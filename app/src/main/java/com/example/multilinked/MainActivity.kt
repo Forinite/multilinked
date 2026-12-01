@@ -57,14 +57,14 @@ import kotlin.random.Random
 /**
  * multilinked: offline chain-relay LIVE voice (one speaker, everyone else listens).
  *
- * Network shape: always a TREE. Every phone carries a group id. Two phones that are
- * already in the same group never link (that link would close a loop). When two
- * groups link they merge into one group id; when a link drops, each side gets a
- * fresh group id so the halves can rejoin later.
- * Audio: because the network is a tree, a frame is simply passed on to every
- * neighbour except the one it came from. No duplicates, no routing decisions.
- * Playback: the phone keeps its audio buffer near 240 ms. If it falls behind it
- * skips frames to catch up; if it runs dry it waits for a cushion to rebuild.
+ * LINKS (group logic): every phone carries a group id. Two phones in the same group never
+ * link (that link would close a loop). Linking two groups merges them; a dropped link gives
+ * each side a fresh group id. So the network is always a tree.
+ *
+ * AUDIO (the earlier, working tree routing): each broadcast is first flooded for 0.4 s, each
+ * phone then picks ONE parent (fewest hops) and sends PRUNE to its other neighbours, and
+ * forwards audio only to neighbours that have not pruned it. If the parent drops or no new
+ * frames arrive for 0.8 s the phone sends GRAFT and picks a parent again.
  */
 class MainActivity : Activity() {
 
@@ -77,6 +77,7 @@ class MainActivity : Activity() {
     private val idOf = HashMap<String, String>()              // endpointId -> device id (for logs)
     private val pending = mutableMapOf<String, String>()      // endpointId -> device name (connecting)
     private val pendingSince = mutableMapOf<String, Long>()
+    private val groupAtConnect = HashMap<String, String>()    // endpointId -> my group when the link was made
     private val loopLinks = HashSet<String>()                 // links being closed because they made a loop
     private var running = false
     private var searching = false
@@ -88,27 +89,42 @@ class MainActivity : Activity() {
 
     // packet types
     private val tAudio = 1
-    private val tHello = 2                                    // "my group is X" (sent right after linking)
-    private val tGroup = 3                                    // "the group is now X" (flooded through the tree)
+    private val tPrune = 2
+    private val tGraft = 3
+    private val tHello = 4                                    // "my group is X" (sent right after linking)
+    private val tGroup = 5                                    // "the group is now X" (passed through the tree)
 
     // audio: 480 samples (60 ms) -> 480 mu-law bytes on the wire, 960 bytes of PCM16 locally
     private val sampleRate = 8000
     private val frameSamples = 480
-    private val frameMs = 60L
     private val pcmFrameBytes = frameSamples * 2
+    private val prebufferFrames = 3
 
-    // playback delay control
-    private val prebufferFrames = 4                           // 240 ms cushion before (re)starting playback
-    private val maxBufferMs = 400L                            // above this, skip frames to catch up
+    // tree settings
+    private val decideAfterMs = 400L      // how long to flood before choosing a parent
+    private val healAfterMs = 800L        // silence that makes a phone look for a new parent
 
     // send queue limit per link
     private val maxInFlight = 4
     private val inFlight = HashMap<Long, Pair<String, Long>>()  // payloadId -> (endpoint, time sent)
     private var dropped = 0
 
+    // per-stream tree state
+    private class StreamState(val sid: Int, var startedAt: Long) {
+        val bestHops = HashMap<String, Int>()     // neighbour -> fewest hops it delivered
+        val order = HashMap<String, Int>()        // neighbour -> order of first delivery
+        val pruned = HashSet<String>()            // neighbours that asked us NOT to send this stream
+        var parent: String? = null
+        var decided = false
+        var isRoot = false                        // true on the speaker for its own stream
+        var lastNewFrameAt = startedAt
+        var lastGraftAt = 0L
+    }
+    private val streams = HashMap<Int, StreamState>()
+
     // statistics, summarised in the log every ~6 s
     private class LinkStats {
-        var sent = 0; var dropped = 0; var done = 0; var failed = 0
+        var sent = 0; var skipped = 0; var dropped = 0; var done = 0; var failed = 0
         var sumMs = 0L; var maxMs = 0L
     }
     private val txStats = HashMap<String, LinkStats>()
@@ -120,14 +136,6 @@ class MainActivity : Activity() {
     private var rxMaxGap = 0L
     private var gapSid = 0
     private var gapLastAt = 0L
-    private var driftInit = false
-    private var driftSid = 0
-    private var driftBaseAt = 0L
-    private var driftBaseSeq = 0
-    private var driftNow = 0L
-    private var driftMin = 0L
-    private var driftMax = 0L
-    private var spkDelayMax = 0L
     private var tickCount = 0
 
     @Volatile private var broadcasting = false
@@ -138,10 +146,7 @@ class MainActivity : Activity() {
     private var framesQueued = 0
     private var framesWritten = 0L
     private var playbackOverflow = 0
-    private var rebuffers = 0
-    private var skippedForDelay = 0
     private var trackStarted = false
-    private var firstPlayLogged = false
     private val handler = Handler(Looper.getMainLooper())
 
     private val endRunnable = Runnable {
@@ -156,6 +161,21 @@ class MainActivity : Activity() {
             tickCount++
             if (tickCount % 3 == 0) logStats()
             handler.postDelayed(this, 2000)
+        }
+    }
+    // watches for a stream that stopped arriving while we expected it
+    private val watch = object : Runnable {
+        override fun run() {
+            if (!running) return
+            val now = SystemClock.elapsedRealtime()
+            for (st in streams.values.toList()) {
+                if (st.isRoot || !st.decided || st.parent == null) continue
+                val quiet = now - st.lastNewFrameAt
+                if (quiet >= healAfterMs && now - st.lastGraftAt > 1500) {
+                    heal(st, "no new frames for $quiet ms")
+                }
+            }
+            handler.postDelayed(this, 400)
         }
     }
 
@@ -261,7 +281,7 @@ class MainActivity : Activity() {
         setContentView(root)
 
         loadPreviousLog()
-        log("App opened. ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), Google Play services ${playServicesVersion()}, device id $myId. Build: tree-only links v1")
+        log("App opened. ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), Google Play services ${playServicesVersion()}, device id $myId. Build: group links + tree routing v1 (audio restored)")
         refreshButtons()
     }
 
@@ -368,6 +388,8 @@ class MainActivity : Activity() {
         packageManager.getPackageInfo("com.google.android.gms", 0).versionName ?: "unknown"
     } catch (_: Exception) { "unknown" }
 
+    private fun hex(sid: Int): String = Integer.toHexString(sid)
+
     // "Name/deviceId" so two phones with the same name can be told apart
     private fun label(ep: String): String {
         val n = neighbors[ep] ?: pending[ep] ?: ep.take(4)
@@ -396,33 +418,40 @@ class MainActivity : Activity() {
         log(if (missing.isEmpty()) "Permissions: all granted" else "Permissions MISSING: ${missing.joinToString { it.substringAfterLast('.') }}")
     }
 
+    private fun treeInfo(): String? {
+        val now = SystemClock.elapsedRealtime()
+        val st = streams.values.maxByOrNull { it.lastNewFrameAt } ?: return null
+        if (now - st.lastNewFrameAt > 20000) return null
+        val p = st.parent
+        val role = when {
+            st.isRoot -> "I am the ROOT"
+            p != null -> "parent ${label(p)}"
+            else -> "parent undecided"
+        }
+        val skip = if (st.pruned.isEmpty()) "nobody" else st.pruned.joinToString(", ") { label(it) }
+        return "TREE ${hex(st.sid)}: $role, not sending to: $skip"
+    }
+
     private fun logStats() {
         val parts = ArrayList<String>()
         for ((ep, st) in txStats) {
-            if (st.sent + st.dropped == 0) continue
+            if (st.sent + st.dropped + st.skipped == 0) continue
             val avg = if (st.done > 0) st.sumMs / st.done else 0
-            parts.add("to ${label(ep)}: sent ${st.sent}, dropped ${st.dropped}, failed ${st.failed}, send time avg ${avg}ms max ${st.maxMs}ms")
+            parts.add("to ${label(ep)}: sent ${st.sent}, skipped(pruned) ${st.skipped}, dropped ${st.dropped}, failed ${st.failed}, send time avg ${avg}ms max ${st.maxMs}ms")
         }
         txStats.clear()
         if (rxFrames + rxGaps + rxStale > 0) {
             val by = (rxNew.keys + rxDup.keys).toSet().joinToString(", ") { "${label(it)} ${rxNew[it] ?: 0} new/${rxDup[it] ?: 0} dup" }
             parts.add("received $rxFrames new frames ($rxGaps missing, $rxStale duplicate/late) by neighbour: $by; longest gap between new frames ${rxMaxGap}ms")
-            val warn = rxDup.filter { it.value > 3 }.keys
-            if (warn.isNotEmpty()) parts.add("WARNING: duplicate frames from ${warn.joinToString(", ") { label(it) }} (a loop may exist)")
-            parts.add("arrival timing vs first frame: now ${driftNow}ms, window ${driftMin}..${driftMax}ms (rising = delay building up in transit)")
             rxFrames = 0; rxGaps = 0; rxStale = 0; rxMaxGap = 0
             rxNew.clear(); rxDup.clear()
-            driftMin = driftNow; driftMax = driftNow
-        }
-        if (broadcasting) {
-            parts.add("speaker: capture-to-send delay max ${spkDelayMax}ms")
-            spkDelayMax = 0
         }
         val t = track
         if (t != null) {
-            val bufMs = if (trackStarted) bufferedMs(t) else 0
-            parts.add("playback: buffered about ${bufMs}ms, device underruns ${t.underrunCount}, rebuffers $rebuffers, frames skipped to cut delay $skippedForDelay, frames lost to a full buffer $playbackOverflow")
+            val bufMs = if (trackStarted) ((framesWritten - t.playbackHeadPosition.toLong()) * 1000 / sampleRate) else 0
+            parts.add("playback: buffered about ${bufMs}ms, underruns so far ${t.underrunCount}, frames lost to a full buffer $playbackOverflow")
         }
+        treeInfo()?.let { parts.add(it) }
         if (parts.isNotEmpty()) log("STATS group $groupId links[${linkList()}] " + parts.joinToString(" | "))
     }
 
@@ -476,6 +505,7 @@ class MainActivity : Activity() {
         refreshButtons()
         updateStatus()
         handler.postDelayed(tick, 2000)
+        handler.postDelayed(watch, 400)
         startSearch()
     }
 
@@ -484,6 +514,7 @@ class MainActivity : Activity() {
         stopSearch("session stopped")
         handler.removeCallbacks(endRunnable)
         handler.removeCallbacks(tick)
+        handler.removeCallbacks(watch)
         stopTrack()
         running = false                     // set first so closing links are not logged as problems
         client.stopAllEndpoints()
@@ -491,9 +522,11 @@ class MainActivity : Activity() {
         idOf.clear()
         pending.clear()
         pendingSince.clear()
+        groupAtConnect.clear()
         loopLinks.clear()
         inFlight.clear()
         txStats.clear()
+        streams.clear()
         rxNew.clear(); rxDup.clear()
         groupId = myId
         nameInput.isEnabled = true
@@ -550,6 +583,7 @@ class MainActivity : Activity() {
             pendingSince.remove(id)
             val lab = label(id)
             pending.remove(id)
+            groupAtConnect.remove(id)
             log("connection attempt with $lab never finished after 15 s: cleared")
         }
     }
@@ -565,7 +599,7 @@ class MainActivity : Activity() {
 
     private fun isAllowed(name: String) = allowed.isEmpty() || allowed.contains(name.trim().lowercase())
 
-    private fun sendControl(ep: String, type: Int, text: String) {
+    private fun sendGroupControl(ep: String, type: Int, text: String) {
         val b = text.toByteArray()
         val buf = ByteBuffer.allocate(2 + b.size)
         buf.put(type.toByte())
@@ -574,22 +608,27 @@ class MainActivity : Activity() {
         client.sendPayload(ep, Payload.fromBytes(buf.array()))
     }
 
+    private fun readText(bytes: ByteArray): String = String(bytes, 2, bytes[1].toInt() and 0xFF)
+
     // Adopt a new group id and pass it on to everyone except the phone that told us
     private fun setGroup(g: String, why: String, except: String?) {
         if (g == groupId) return
         log("GROUP $groupId -> $g ($why)")
         groupId = g
-        for (ep in neighbors.keys) if (ep != except) sendControl(ep, tGroup, g)
+        for (ep in neighbors.keys) if (ep != except) sendGroupControl(ep, tGroup, g)
         updateStatus()
     }
 
-    // Right after linking: compare groups. The side with the larger id adopts the smaller one.
+    // Right after linking: compare the groups the two phones had when they linked.
+    // (Using the group from link time, not the current one, so the order the hellos
+    // arrive in cannot make a good link look like a loop.)
     private fun handleHello(from: String, theirGroup: String) {
-        log("HELLO from ${label(from)}: their group $theirGroup, mine $groupId")
-        if (theirGroup == groupId) {
-            // Same group: this link closes a loop. Keep the network a tree by closing it.
+        val mine = groupAtConnect[from] ?: groupId
+        log("HELLO from ${label(from)}: their group $theirGroup, my group when we linked $mine, my group now $groupId")
+        if (theirGroup == mine) {
+            // Same group before linking: this link closes a loop. Keep the network a tree by closing it.
             loopLinks.add(from)
-            log("LOOP: ${label(from)} is already in my group, so this link makes a loop. Closing it.")
+            log("LOOP: ${label(from)} was already in my group, so this link makes a loop. Closing it.")
             if (myId > (idOf[from] ?: "")) client.disconnectFromEndpoint(from)
         } else if (theirGroup < groupId) {
             setGroup(theirGroup, "merged with ${label(from)}", from)
@@ -654,9 +693,10 @@ class MainActivity : Activity() {
             if (!isAllowed(adv.name)) { rejectRequest(endpointId, who, "not in my allowed list"); return }
             if (adv.group == groupId) { rejectRequest(endpointId, who, "same group as mine, would make a loop"); return }
             if (neighbors.size >= maxLinks) { rejectRequest(endpointId, who, "I already have $maxLinks links"); return }
-            log("connection with $who initiated: accepting")
+            log("connection with $who initiated: accepting (my group $groupId)")
             pending[endpointId] = adv.name
             pendingSince[endpointId] = SystemClock.elapsedRealtime()
+            groupAtConnect[endpointId] = groupId          // remembered before any hello can arrive
             client.acceptConnection(endpointId, payloadCallback)
         }
 
@@ -667,9 +707,17 @@ class MainActivity : Activity() {
             if (result.status.isSuccess && name != null) {
                 neighbors[endpointId] = name
                 addLine("[linked with ${label(endpointId)}] (now ${neighbors.size} link${if (neighbors.size == 1) "" else "s"})")
-                sendControl(endpointId, tHello, groupId)
+                sendGroupControl(endpointId, tHello, groupAtConnect[endpointId] ?: groupId)
+                // A new neighbour during a live stream: tell it not to send us that stream
+                val now = SystemClock.elapsedRealtime()
+                for (st in streams.values) {
+                    if (!st.isRoot && st.parent != null && now - st.lastNewFrameAt < 5000) {
+                        sendStreamControl(endpointId, tPrune, st.sid)
+                    }
+                }
                 stopSearch("linked with ${label(endpointId)}")
             } else {
+                groupAtConnect.remove(endpointId)
                 log("connection with ${name ?: label(endpointId)} FAILED: code $code (${ConnectionsStatusCodes.getStatusCodeString(code)})")
             }
             updateStatus()
@@ -679,8 +727,13 @@ class MainActivity : Activity() {
             if (!running) return
             val lab = label(endpointId)
             val name = neighbors.remove(endpointId)
+            groupAtConnect.remove(endpointId)
             if (name != null) {
                 addLine("[link with $lab dropped] (now ${neighbors.size} link${if (neighbors.size == 1) "" else "s"})")
+                for (st in streams.values.toList()) {
+                    st.pruned.remove(endpointId)
+                    if (!st.isRoot && st.parent == endpointId) heal(st, "parent $lab dropped")
+                }
                 if (loopLinks.remove(endpointId)) {
                     log("that was a redundant loop link: the network is still one group")
                 } else {
@@ -697,6 +750,7 @@ class MainActivity : Activity() {
 
     // ---------- packets ----------
     // audio: [type 1][streamId 4][frame number 4][hops 1][nameLen 1][name][mu-law audio]
+    // prune/graft: [type 1][streamId 4]
     // hello/group: [type 1][length 1][group id text]
 
     private val hopsOffset = 9
@@ -714,15 +768,23 @@ class MainActivity : Activity() {
         return buf.array()
     }
 
+    private fun sendStreamControl(ep: String, type: Int, sid: Int) {
+        val b = ByteBuffer.allocate(5)
+        b.put(type.toByte())
+        b.putInt(sid)
+        client.sendPayload(ep, Payload.fromBytes(b.array()))
+    }
+
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             val bytes = payload.asBytes() ?: return
-            if (bytes.size < 2) return
+            if (bytes.isEmpty()) return
             try {
                 when (bytes[0].toInt() and 0xFF) {
                     tAudio -> handleAudio(bytes, endpointId)
-                    tHello -> handleHello(endpointId, String(bytes, 2, bytes[1].toInt() and 0xFF))
-                    tGroup -> handleGroup(endpointId, String(bytes, 2, bytes[1].toInt() and 0xFF))
+                    tPrune, tGraft -> handleStreamControl(bytes, endpointId)
+                    tHello -> handleHello(endpointId, readText(bytes))
+                    tGroup -> handleGroup(endpointId, readText(bytes))
                 }
             } catch (e: Exception) {
                 log("bad packet from ${label(endpointId)}: ${e.message}")
@@ -745,7 +807,57 @@ class MainActivity : Activity() {
         }
     }
 
-    // The relay rule: pass each new frame to every neighbour except the one it came from, then play it
+    private fun stateFor(sid: Int): StreamState {
+        streams[sid]?.let { return it }
+        val st = StreamState(sid, SystemClock.elapsedRealtime())
+        streams[sid] = st
+        if (streams.size > 3) {
+            val victim = streams.values.filter { it !== st && !it.isRoot }.minByOrNull { it.startedAt }
+            if (victim != null) streams.remove(victim.sid)
+        }
+        return st
+    }
+
+    private fun handleStreamControl(bytes: ByteArray, from: String) {
+        val type = bytes[0].toInt() and 0xFF
+        val sid = ByteBuffer.wrap(bytes).getInt(1)
+        val st = stateFor(sid)
+        if (type == tPrune) {
+            st.pruned.add(from)
+            log("PRUNE from ${label(from)} for stream ${hex(sid)}: I will not send it to them")
+        } else {
+            st.pruned.remove(from)
+            log("GRAFT from ${label(from)} for stream ${hex(sid)}: I will send it to them again")
+        }
+    }
+
+    // Choose the neighbour that delivered the stream in the fewest hops as the one parent
+    private fun decideParent(st: StreamState) {
+        val parent = st.bestHops.keys.filter { neighbors.containsKey(it) }
+            .minWithOrNull(compareBy<String>({ st.bestHops[it] ?: 99 }, { st.order[it] ?: 99 })) ?: return
+        st.parent = parent
+        st.decided = true
+        val others = neighbors.keys.filter { it != parent }
+        for (ep in others) sendStreamControl(ep, tPrune, st.sid)
+        val heard = st.bestHops.entries.joinToString(", ") { "${label(it.key)}=${it.value}" }
+        log("TREE stream ${hex(st.sid)}: parent ${label(parent)} (heard hop counts: $heard); told ${others.size} other neighbour(s) not to send it to me: ${if (others.isEmpty()) "-" else others.joinToString(", ") { label(it) }}")
+    }
+
+    // Lost the parent: ask every neighbour to send the stream again, then choose again
+    private fun heal(st: StreamState, why: String) {
+        val now = SystemClock.elapsedRealtime()
+        log("HEAL stream ${hex(st.sid)}: $why. Asking ${neighbors.size} neighbour(s) to send it to me again")
+        st.parent = null
+        st.decided = false
+        st.bestHops.clear()
+        st.order.clear()
+        st.startedAt = now
+        st.lastGraftAt = now
+        st.lastNewFrameAt = now
+        for (ep in neighbors.keys) sendStreamControl(ep, tGraft, st.sid)
+    }
+
+    // The relay rule, per audio frame: forward it onward (only to neighbours that want it), then play it
     private fun handleAudio(bytes: ByteArray, from: String) {
         val buf = ByteBuffer.wrap(bytes)
         buf.get()                                    // type
@@ -756,30 +868,30 @@ class MainActivity : Activity() {
         val nameBytes = ByteArray(nameLen); buf.get(nameBytes)
         val audio = ByteArray(buf.remaining()); buf.get(audio)
 
-        // The network is a tree so duplicates should not happen; if they do, drop them
+        val st = stateFor(sid)
+        if (st.isRoot) { rxStale++; return }         // our own stream coming back to us
+
+        val now = SystemClock.elapsedRealtime()
+        val recvHops = hops + 1
+        val prev = st.bestHops[from]
+        if (prev == null) st.order[from] = st.order.size
+        if (prev == null || recvHops < prev) st.bestHops[from] = recvHops
+        if (!st.decided && now - st.startedAt >= decideAfterMs) decideParent(st)
+
+        // Only accept frames newer than the last one: drops duplicates (loops) and late frames
         val last = lastSeq[sid]
         if (last != null && seq <= last) {
             rxStale++
             rxDup[from] = (rxDup[from] ?: 0) + 1
             return
         }
-        val now = SystemClock.elapsedRealtime()
-        val recvHops = hops + 1
-        if (last == null) log("new stream from ${String(nameBytes)} via ${label(from)}, $recvHops hop(s)")
+        if (last == null) log("new stream ${hex(sid)} from ${String(nameBytes)} via ${label(from)}, $recvHops hop(s)")
         else if (seq > last + 1) rxGaps += seq - last - 1
         lastSeq[sid] = seq
         rxFrames++
         rxNew[from] = (rxNew[from] ?: 0) + 1
+        st.lastNewFrameAt = now
 
-        // how late is this frame compared with when it "should" have arrived?
-        if (!driftInit || sid != driftSid) {
-            driftInit = true; driftSid = sid; driftBaseAt = now; driftBaseSeq = seq
-            driftNow = 0; driftMin = 0; driftMax = 0
-        } else {
-            driftNow = (now - driftBaseAt) - (seq - driftBaseSeq).toLong() * frameMs
-            if (driftNow < driftMin) driftMin = driftNow
-            if (driftNow > driftMax) driftMax = driftNow
-        }
         if (sid == gapSid && gapLastAt != 0L) {
             val g = now - gapLastAt
             if (g > rxMaxGap) rxMaxGap = g
@@ -789,18 +901,20 @@ class MainActivity : Activity() {
 
         val forward = bytes.copyOf()
         forward[hopsOffset] = (hops + 1).toByte()
-        forwardAudio(forward, from)
+        forwardAudio(forward, from, st)
 
         if (!isSpeaker) play(sid, String(nameBytes), recvHops, audio)
     }
 
-    // Send to every neighbour except one, but never let a slow link build up a backlog
-    private fun forwardAudio(packet: ByteArray, except: String?) {
+    // Send to every neighbour except one and except those that pruned us,
+    // but never let a slow link build up a backlog
+    private fun forwardAudio(packet: ByteArray, except: String?, st: StreamState?) {
         val now = SystemClock.elapsedRealtime()
         inFlight.entries.removeIf { now - it.value.second > 1000 }   // safety: forget stale entries
         for (endpoint in neighbors.keys) {
             if (endpoint == except) continue
             val ls = txStats.getOrPut(endpoint) { LinkStats() }
+            if (st != null && st.pruned.contains(endpoint)) { ls.skipped++; continue }
             val waiting = inFlight.values.count { it.first == endpoint }
             if (waiting >= maxInFlight) { dropped++; ls.dropped++; continue }   // link is behind: drop
             val payload = Payload.fromBytes(packet)
@@ -854,11 +968,13 @@ class MainActivity : Activity() {
         }
 
         val sid = Random.nextInt()
-        lastSeq[sid] = Int.MAX_VALUE        // ignore our own frames if they ever loop back to us
-        spkDelayMax = 0
+        lastSeq[sid] = Int.MAX_VALUE        // ignore our own frames if they loop back to us
+        val root = stateFor(sid)
+        root.isRoot = true
+        root.decided = true
         broadcasting = true
         refreshButtons()
-        addLine("[you are broadcasting, stream ${Integer.toHexString(sid)}, group $groupId, linked to: ${linkList()}]${if (searching) " (note: still searching)" else ""}")
+        addLine("[you are broadcasting, stream ${hex(sid)}, group $groupId, linked to: ${linkList()}]${if (searching) " (note: still searching)" else ""}")
 
         Thread {
             val pcm = ByteArray(pcmFrameBytes)
@@ -879,12 +995,7 @@ class MainActivity : Activity() {
                         audio[i] = muLawEncode(sample)
                     }
                     val packet = encode(sid, seq++, 0, myName, audio)
-                    val captured = SystemClock.elapsedRealtime()
-                    handler.post {                                     // send from the main thread
-                        val wait = SystemClock.elapsedRealtime() - captured
-                        if (wait > spkDelayMax) spkDelayMax = wait
-                        forwardAudio(packet, null)
-                    }
+                    handler.post { forwardAudio(packet, null, root) }   // send from the main thread
                 }
             } finally {
                 try { rec.stop() } catch (_: Exception) {}
@@ -906,7 +1017,7 @@ class MainActivity : Activity() {
         stopTrack()
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val size = maxOf(minBuf, sampleRate)          // about 0.5 s of room; we keep far less in it
+        val size = maxOf(minBuf, sampleRate)          // about 0.5 s buffer caps the delay
         track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -926,40 +1037,13 @@ class MainActivity : Activity() {
         framesQueued = 0
         framesWritten = 0
         playbackOverflow = 0
-        rebuffers = 0
-        skippedForDelay = 0
         trackStarted = false
-        firstPlayLogged = false
         addLine("$sender is speaking ($hops hop${if (hops == 1) "" else "s"})")
-    }
-
-    // how much audio is waiting to be played, in milliseconds
-    private fun bufferedMs(t: AudioTrack): Long {
-        val head = t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-        return (framesWritten - head) * 1000 / sampleRate
     }
 
     private fun play(sid: Int, sender: String, hops: Int, audio: ByteArray) {
         if (track == null || sid != curSid) startTrack(sid, sender, hops)
         val t = track ?: return
-
-        if (trackStarted) {
-            val buffered = bufferedMs(t)
-            if (buffered <= 0) {
-                // ran dry: pause and wait for a cushion to build up again
-                t.pause()
-                trackStarted = false
-                framesQueued = 0
-                rebuffers++
-            } else if (buffered > maxBufferMs) {
-                // too far behind: skip this frame to bring the delay back down
-                skippedForDelay++
-                handler.removeCallbacks(endRunnable)
-                handler.postDelayed(endRunnable, 1500)
-                return
-            }
-        }
-
         val pcm = ByteArray(audio.size * 2)
         for (i in audio.indices) {
             val s = muLawDecode(audio[i])
@@ -973,7 +1057,7 @@ class MainActivity : Activity() {
         if (!trackStarted && framesQueued >= prebufferFrames) {
             t.play()
             trackStarted = true
-            if (!firstPlayLogged) { firstPlayLogged = true; log("playback started") }
+            log("playback started")
         }
         handler.removeCallbacks(endRunnable)
         handler.postDelayed(endRunnable, 1500)         // no frames for 1.5 s = speaker stopped
