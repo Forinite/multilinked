@@ -7,19 +7,27 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -30,6 +38,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.nearby.Nearby
@@ -52,6 +61,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.random.Random
 
 /**
@@ -61,14 +72,18 @@ import kotlin.random.Random
  * link (that link would close a loop). Linking two groups merges them; a dropped link gives
  * each side a fresh group id. So the network is always a tree.
  *
- * AUDIO (the earlier, working tree routing): each broadcast is first flooded for 0.4 s, each
- * phone then picks ONE parent (fewest hops) and sends PRUNE to its other neighbours, and
- * forwards audio only to neighbours that have not pruned it. If the parent drops or no new
- * frames arrive for 0.8 s the phone sends GRAFT and picks a parent again.
+ * AUDIO (tree routing): each broadcast is first flooded for 0.4 s, each phone then picks ONE
+ * parent (fewest hops) and sends PRUNE to its other neighbours, and forwards audio only to
+ * neighbours that have not pruned it. If the parent drops or no new frames arrive for 0.8 s
+ * the phone sends GRAFT and picks a parent again.
+ *
+ * SCREENS: Home (speak/listen slider, start + search bar, Sources and Recipients lists) and
+ * Settings (name, blocked names, optional "only link with" list, logs).
  */
 class MainActivity : Activity() {
 
     private val serviceId = "com.example.multilinked"
+    private val logEmail = "obefortune2@gmail.com"
     private val myId = UUID.randomUUID().toString().take(6)
     private var groupId = myId                                // changes as groups merge / split
     private lateinit var client: ConnectionsClient
@@ -82,7 +97,8 @@ class MainActivity : Activity() {
     private var running = false
     private var searching = false
     private var myName = ""
-    private var allowed = setOf<String>()                     // empty = link with anyone
+    private var allowed = setOf<String>()                     // "only link with" (empty = anyone)
+    private var blocked = setOf<String>()                     // names never to link with
     private var isSpeaker = false
     private val searchSeconds = 30
     private val maxLinks = 5
@@ -121,6 +137,7 @@ class MainActivity : Activity() {
         var lastGraftAt = 0L
     }
     private val streams = HashMap<Int, StreamState>()
+    private var rootState: StreamState? = null
 
     // statistics, summarised in the log every ~6 s
     private class LinkStats {
@@ -185,109 +202,354 @@ class MainActivity : Activity() {
     private val logFile by lazy { File(filesDir, "multilinked.log") }
     private var logVisible = false
 
+    // settings storage
+    private val prefs by lazy { getSharedPreferences("multilinked", Context.MODE_PRIVATE) }
+    private var savedName = ""
+
+    // colours
+    private val cBg = Color.parseColor("#F3F6FC")
+    private val cWhite = Color.WHITE
+    private val cText = Color.parseColor("#1B2B4B")
+    private val cMuted = Color.parseColor("#6F7F9C")
+    private val cBorder = Color.parseColor("#C5D5F0")
+    private val cAccent = Color.parseColor("#2F6FDE")
+    private val cAccentSoft = Color.parseColor("#DCE8FB")
+    private val cDull = Color.parseColor("#C9D3E6")
+    private val cDanger = Color.parseColor("#E5484D")
+    private val cInactive = Color.parseColor("#A9B6CC")
+
     // views
-    private lateinit var mainView: LinearLayout
+    private lateinit var appView: LinearLayout
+    private lateinit var homePage: ScrollView
+    private lateinit var settingsPage: ScrollView
     private lateinit var logPanel: LinearLayout
     private lateinit var logText: TextView
     private lateinit var logScroll: ScrollView
-    private lateinit var nameInput: EditText
-    private lateinit var allowedInput: EditText
-    private lateinit var roleBtn: Button
-    private lateinit var toggle: Button
-    private lateinit var searchBtn: Button
+    private lateinit var speakHalf: TextView
+    private lateinit var listenHalf: TextView
+    private lateinit var sliderBox: LinearLayout
+    private lateinit var startCircle: FrameLayout
+    private lateinit var startIcon: IconView
+    private lateinit var startCaption: TextView
+    private lateinit var searchCircle: FrameLayout
+    private lateinit var searchIcon: IconView
+    private lateinit var searchCaption: TextView
+    private lateinit var micGroup: LinearLayout
+    private lateinit var micCircle: FrameLayout
+    private lateinit var micIcon: IconView
+    private lateinit var micCaption: TextView
+    private lateinit var centerText: TextView
     private lateinit var statusView: TextView
-    private lateinit var chatView: TextView
-    private lateinit var scroll: ScrollView
-    private lateinit var talkBtn: Button
+    private lateinit var eventView: TextView
+    private lateinit var sourcesBox: LinearLayout
+    private lateinit var recipientsBox: LinearLayout
+    private lateinit var nameInput: EditText
+    private lateinit var blockedInput: EditText
+    private lateinit var allowedInput: EditText
+    private lateinit var navHome: FrameLayout
+    private lateinit var navSettings: FrameLayout
+    private var settingsShown = false
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    // ---------- small UI helpers ----------
+
+    private fun rounded(fill: Int, radiusDp: Int, strokeColor: Int = 0, strokeDp: Int = 0): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(radiusDp).toFloat()
+            if (strokeDp > 0) setStroke(dp(strokeDp), strokeColor)
+        }
+
+    private fun circle(fill: Int): GradientDrawable =
+        GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(fill) }
+
+    private fun tv(text: String, sp: Float, color: Int, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = sp
+            setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+
+    private fun lp(w: Int, h: Int, top: Int = 0, bottom: Int = 0): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(w, h).apply { topMargin = dp(top); bottomMargin = dp(bottom) }
+
+    private fun circleButton(sizeDp: Int, kind: Int): Pair<FrameLayout, IconView> {
+        val icon = IconView(this, kind, Color.WHITE)
+        val fl = FrameLayout(this)
+        fl.addView(icon, FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp)))
+        return Pair(fl, icon)
+    }
+
+    private fun styledButton(text: String, fill: Int, textColor: Int): Button =
+        Button(this).apply {
+            this.text = text
+            isAllCaps = false
+            setTextColor(textColor)
+            background = rounded(fill, 24)
+            textSize = 15f
+        }
+
+    private fun styledEdit(text: String, hint: String): EditText =
+        EditText(this).apply {
+            setText(text)
+            this.hint = hint
+            setSingleLine()
+            textSize = 16f
+            setTextColor(cText)
+            background = rounded(cWhite, 14, cBorder, 2)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
 
     private fun row(vararg views: View): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         for (v in views) addView(v, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
     }
 
+    // A rounded container with a title: the two lists use the identical card
+    private fun makeCard(title: String): Pair<LinearLayout, LinearLayout> {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(cWhite, 22, cBorder, 2)
+            setPadding(dp(14), dp(12), dp(14), dp(14))
+            minimumHeight = dp(130)
+        }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        card.addView(tv(title, 15f, cAccent, true))
+        card.addView(box, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        return Pair(card, box)
+    }
+
+    // ---------- screens ----------
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         client = Nearby.getConnectionsClient(this)
+        loadSettings()
+        buildUi()
+        loadPreviousLog()
+        log("App opened. ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), Google Play services ${playServicesVersion()}, device id $myId. Build: new design v1 (group links + tree routing)")
+        refreshButtons()
+    }
 
-        // ----- main screen -----
-        mainView = LinearLayout(this).apply {
+    private fun buildUi() {
+        // ===== home page =====
+        val homeCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(dp(16), dp(16), dp(16), dp(24))
         }
-        nameInput = EditText(this).apply {
-            hint = "This device's name (e.g. B)"; setText("A"); setSingleLine()
+        homeCol.addView(tv("multilinked", 22f, cText, true))
+
+        // speak / listen slider: the active half is saturated with white text, the other is duller
+        speakHalf = tv("speak", 17f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(8), dp(14), dp(8), dp(14))
+            setOnClickListener { setRole(true) }
         }
-        allowedInput = EditText(this).apply {
-            hint = "Only link with (e.g. A,C). Empty = anyone"; setSingleLine()
+        listenHalf = tv("listen", 17f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(8), dp(14), dp(8), dp(14))
+            setOnClickListener { setRole(false) }
         }
-        roleBtn = Button(this).apply {
-            setOnClickListener { isSpeaker = !isSpeaker; refreshButtons() }
+        sliderBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(cAccentSoft, 28)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
         }
-        toggle = Button(this).apply {
-            setOnClickListener { if (running) stopSession() else requestPermsThenStart() }
-        }
-        searchBtn = Button(this).apply {
-            setOnClickListener { if (searching) stopSearch("stopped by you") else startSearch() }
-        }
-        val logsBtn = Button(this).apply {
-            text = "Show logs"
-            setOnClickListener { showLogs(true) }
-        }
-        statusView = TextView(this).apply { text = "Stopped"; setPadding(0, dp(6), 0, dp(6)) }
-        chatView = TextView(this).apply { textSize = 16f }
-        scroll = ScrollView(this).apply { addView(chatView) }
-        talkBtn = Button(this).apply {
-            textSize = 18f
-            setOnClickListener { if (broadcasting) stopBroadcast() else startBroadcast() }
+        sliderBox.addView(speakHalf, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(3) })
+        sliderBox.addView(listenHalf, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(3) })
+        homeCol.addView(sliderBox, lp(MATCH_PARENT, WRAP_CONTENT, top = 16))
+
+        // session bar: [start circle] [centre: status text or mic button] [search circle]
+        val (startFl, startIc) = circleButton(58, ICON_PLAY)
+        startCircle = startFl; startIcon = startIc
+        startCircle.setOnClickListener { if (running) stopSession() else requestPermsThenStart() }
+        startCaption = tv("start", 12f, cAccent, true).apply { gravity = Gravity.CENTER }
+        val startGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            addView(startCircle, LinearLayout.LayoutParams(dp(58), dp(58)))
+            addView(startCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 3))
         }
 
-        mainView.addView(nameInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        mainView.addView(allowedInput, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        mainView.addView(roleBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        mainView.addView(row(toggle, searchBtn), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        mainView.addView(logsBtn, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        mainView.addView(statusView, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        mainView.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        mainView.addView(talkBtn, LinearLayout.LayoutParams(MATCH_PARENT, dp(100)))
+        val (searchFl, searchIc) = circleButton(58, ICON_SEARCH)
+        searchCircle = searchFl; searchIcon = searchIc
+        searchCircle.setOnClickListener { if (searching) stopSearch("stopped by you") else startSearch() }
+        searchCaption = tv("search", 12f, cAccent, true).apply { gravity = Gravity.CENTER }
+        val searchGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            addView(searchCircle, LinearLayout.LayoutParams(dp(58), dp(58)))
+            addView(searchCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 3))
+        }
 
-        // ----- log screen -----
+        val (micFl, micIc) = circleButton(58, ICON_MIC_OFF)
+        micCircle = micFl; micIcon = micIc
+        micCircle.setOnClickListener { if (broadcasting) stopBroadcast() else startBroadcast() }
+        micCaption = tv("mic", 12f, cAccent, true).apply { gravity = Gravity.CENTER }
+        micGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            addView(micCircle, LinearLayout.LayoutParams(dp(58), dp(58)))
+            addView(micCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 3))
+        }
+        centerText = tv("Tap start", 15f, cMuted).apply { gravity = Gravity.CENTER }
+        val center = FrameLayout(this)
+        center.addView(centerText, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
+        center.addView(micGroup, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(cWhite, 44, cBorder, 2)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        bar.addView(startGroup, LinearLayout.LayoutParams(dp(78), WRAP_CONTENT))
+        bar.addView(center, LinearLayout.LayoutParams(0, dp(90), 1f))
+        bar.addView(searchGroup, LinearLayout.LayoutParams(dp(78), WRAP_CONTENT))
+        homeCol.addView(bar, lp(MATCH_PARENT, WRAP_CONTENT, top = 16))
+
+        statusView = tv("Not running", 12f, cMuted).apply { gravity = Gravity.CENTER }
+        eventView = tv("", 12f, cText).apply { gravity = Gravity.CENTER }
+        homeCol.addView(statusView, lp(MATCH_PARENT, WRAP_CONTENT, top = 10))
+        homeCol.addView(eventView, lp(MATCH_PARENT, WRAP_CONTENT, top = 2))
+
+        // two identical cards: where audio comes from, and who gets it from this phone
+        val (srcCard, srcBox) = makeCard("Sources")
+        val (recCard, recBox) = makeCard("Recipients")
+        sourcesBox = srcBox; recipientsBox = recBox
+        homeCol.addView(srcCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 16))
+        homeCol.addView(recCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
+
+        homePage = ScrollView(this).apply { addView(homeCol) }
+
+        // ===== settings page =====
+        val sCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(24))
+        }
+        sCol.addView(tv("Settings", 22f, cText, true))
+
+        sCol.addView(tv("Your name", 15f, cAccent, true), lp(WRAP_CONTENT, WRAP_CONTENT, top = 18))
+        nameInput = styledEdit(savedName, "Your name")
+        sCol.addView(nameInput, lp(MATCH_PARENT, WRAP_CONTENT, top = 6))
+        sCol.addView(tv("This is what other phones see. A random 3-letter name was picked for you.", 12f, cMuted),
+            lp(WRAP_CONTENT, WRAP_CONTENT, top = 4))
+
+        sCol.addView(tv("Never connect to these names", 15f, cAccent, true), lp(WRAP_CONTENT, WRAP_CONTENT, top = 18))
+        blockedInput = styledEdit(prefs.getString("blocked", "") ?: "", "e.g. KIM, TEO")
+        sCol.addView(blockedInput, lp(MATCH_PARENT, WRAP_CONTENT, top = 6))
+        sCol.addView(tv("Separate names with commas. Blocking a name blocks every phone using it.", 12f, cMuted),
+            lp(WRAP_CONTENT, WRAP_CONTENT, top = 4))
+
+        sCol.addView(tv("Only link with (for testing)", 15f, cAccent, true), lp(WRAP_CONTENT, WRAP_CONTENT, top = 18))
+        allowedInput = styledEdit(prefs.getString("allowed", "") ?: "", "empty = anyone")
+        sCol.addView(allowedInput, lp(MATCH_PARENT, WRAP_CONTENT, top = 6))
+        sCol.addView(tv("If you fill this in, this phone links only with these names. Handy for building a chain in one room.", 12f, cMuted),
+            lp(WRAP_CONTENT, WRAP_CONTENT, top = 4))
+
+        val saveBtn = styledButton("Save settings", cAccent, Color.WHITE)
+        saveBtn.setOnClickListener { saveSettings(); Toast.makeText(this, "Saved. Applies the next time you start a session.", Toast.LENGTH_LONG).show() }
+        sCol.addView(saveBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 22))
+
+        val logsBtn = styledButton("Show logs", cAccentSoft, cAccent)
+        logsBtn.setOnClickListener { showLogs(true) }
+        sCol.addView(logsBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 10))
+
+        settingsPage = ScrollView(this).apply { addView(sCol); visibility = View.GONE }
+
+        // ===== bottom navigation: home and settings =====
+        val homeNavIcon = IconView(this, ICON_HOME, cAccent)
+        navHome = FrameLayout(this).apply {
+            addView(homeNavIcon, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
+            setOnClickListener { showPage(false) }
+        }
+        val settingsNavIcon = IconView(this, ICON_SETTINGS, cAccent)
+        navSettings = FrameLayout(this).apply {
+            addView(settingsNavIcon, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
+            setOnClickListener { showPage(true) }
+        }
+        val nav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(cWhite, 0, cBorder, 1)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        for (cellView in listOf(navHome, navSettings)) {
+            val cellBox = LinearLayout(this).apply { gravity = Gravity.CENTER }
+            cellBox.addView(cellView, LinearLayout.LayoutParams(dp(56), dp(56)))
+            nav.addView(cellBox, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+
+        val content = FrameLayout(this)
+        content.addView(homePage, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        content.addView(settingsPage, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        appView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(cBg)
+        }
+        appView.addView(content, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        appView.addView(nav, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        // ===== log screen =====
         logPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setBackgroundColor(cBg)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
             visibility = View.GONE
         }
-        val backBtn = Button(this).apply { text = "Back"; setOnClickListener { showLogs(false) } }
-        val shareBtn = Button(this).apply { text = "Text"; setOnClickListener { shareLog() } }
-        val fileBtn = Button(this).apply { text = "File"; setOnClickListener { shareLogFile() } }
-        val clearBtn = Button(this).apply {
-            text = "Clear"
+        val backBtn = styledButton("Back", cAccentSoft, cAccent).apply { setOnClickListener { showLogs(false) } }
+        val clearBtn = styledButton("Clear", cAccentSoft, cAccent).apply {
             setOnClickListener {
                 logLines.clear()
                 try { logFile.writeText("") } catch (_: Exception) {}
                 logText.text = ""
             }
         }
-        logText = TextView(this).apply { textSize = 11f; typeface = Typeface.MONOSPACE; setTextIsSelectable(true) }
+        val emailBtn = styledButton("Email", cAccent, Color.WHITE).apply { setOnClickListener { emailLog() } }
+        val fileBtn = styledButton("File", cAccentSoft, cAccent).apply { setOnClickListener { shareLogFile() } }
+        val textBtn = styledButton("Text", cAccentSoft, cAccent).apply { setOnClickListener { shareLog() } }
+        logText = TextView(this).apply {
+            textSize = 11f; typeface = Typeface.MONOSPACE; setTextColor(cText); setTextIsSelectable(true)
+        }
         logScroll = ScrollView(this).apply { addView(logText) }
-        logPanel.addView(row(backBtn, shareBtn, fileBtn, clearBtn), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        logPanel.addView(row(backBtn, clearBtn), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        logPanel.addView(row(emailBtn, fileBtn, textBtn), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         logPanel.addView(logScroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
         val root = FrameLayout(this)
-        root.addView(mainView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        root.setBackgroundColor(cBg)
+        root.addView(appView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(logPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(root)
+        showPage(false)
+    }
 
-        loadPreviousLog()
-        log("App opened. ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), Google Play services ${playServicesVersion()}, device id $myId. Build: group links + tree routing v1 (audio restored)")
+    private fun showPage(settings: Boolean) {
+        settingsShown = settings
+        homePage.visibility = if (settings) View.GONE else View.VISIBLE
+        settingsPage.visibility = if (settings) View.VISIBLE else View.GONE
+        navHome.background = if (!settings) circle(cAccentSoft) else null
+        navSettings.background = if (settings) circle(cAccentSoft) else null
+    }
+
+    private fun setRole(speaker: Boolean) {
+        if (running) {
+            Toast.makeText(this, "Stop the session to switch between speak and listen", Toast.LENGTH_SHORT).show()
+            return
+        }
+        isSpeaker = speaker
         refreshButtons()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (logVisible) showLogs(false) else super.onBackPressed()
+        when {
+            logVisible -> showLogs(false)
+            settingsShown -> showPage(false)
+            else -> super.onBackPressed()
+        }
+    }
+
+    override fun onPause() {
+        saveSettings()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -295,17 +557,137 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    // ---------- settings ----------
+
+    private fun generateName(): String = (1..3).map { ('A'..'Z').random() }.joinToString("")
+
+    private fun loadSettings() {
+        savedName = prefs.getString("name", null)?.takeIf { it.isNotBlank() }
+            ?: generateName().also { prefs.edit().putString("name", it).apply() }
+    }
+
+    private fun saveSettings() {
+        if (!::nameInput.isInitialized) return
+        val n = nameInput.text.toString().trim()
+        if (n.isNotEmpty()) savedName = n
+        prefs.edit()
+            .putString("name", savedName)
+            .putString("blocked", blockedInput.text.toString())
+            .putString("allowed", allowedInput.text.toString())
+            .apply()
+    }
+
+    private fun parseNames(text: String): Set<String> =
+        text.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+
+    // why a phone with this name must not be linked with (null = fine)
+    private fun whyNotAllowed(name: String): String? {
+        val n = name.trim().lowercase()
+        return when {
+            blocked.contains(n) -> "blocked in your settings"
+            allowed.isNotEmpty() && !allowed.contains(n) -> "not in my only-link-with list"
+            else -> null
+        }
+    }
+
+    // ---------- keeping the screen up to date ----------
+
     private fun refreshButtons() {
-        roleBtn.isEnabled = !running
-        roleBtn.text = if (isSpeaker) "Role: SPEAKER (tap to change)" else "Role: Listener (tap to change)"
-        toggle.text = if (running) "Stop session" else "Start session"
-        searchBtn.isEnabled = running
-        searchBtn.text = if (searching) "Searching... (tap to stop)" else "Search for devices"
-        talkBtn.isEnabled = running && isSpeaker
-        talkBtn.text = when {
-            !isSpeaker -> "Listening (only the speaker can talk)"
-            broadcasting -> "Stop broadcasting"
-            else -> "Start broadcasting"
+        if (!::startCircle.isInitialized) return
+        // slider: active half saturated with white text, the other duller
+        speakHalf.background = rounded(if (isSpeaker) cAccent else cDull, 24)
+        speakHalf.setTextColor(if (isSpeaker) Color.WHITE else cMuted)
+        listenHalf.background = rounded(if (!isSpeaker) cAccent else cDull, 24)
+        listenHalf.setTextColor(if (!isSpeaker) Color.WHITE else cMuted)
+        sliderBox.alpha = if (running) 0.65f else 1f
+
+        // start / stop
+        startCircle.background = circle(if (running) cDanger else cAccent)
+        startIcon.set(if (running) ICON_STOP else ICON_PLAY, Color.WHITE)
+        startCaption.text = if (running) "stop" else "start"
+        startCaption.setTextColor(if (running) cDanger else cAccent)
+
+        // search
+        searchCircle.isEnabled = running
+        searchCircle.alpha = if (running) 1f else 0.4f
+        searchCircle.background = circle(if (searching) cAccent else cAccentSoft)
+        searchIcon.set(ICON_SEARCH, if (searching) Color.WHITE else cAccent)
+        searchCaption.text = if (searching) "searching" else "search"
+
+        // centre of the bar: mic button when speaking, a short note when listening
+        micGroup.visibility = if (isSpeaker) View.VISIBLE else View.GONE
+        centerText.visibility = if (isSpeaker) View.GONE else View.VISIBLE
+        centerText.text = if (running) "Listening" else "Tap start"
+        micCircle.isEnabled = running && isSpeaker
+        micCircle.alpha = if (running) 1f else 0.4f
+        micCircle.background = circle(if (broadcasting) cDanger else cAccentSoft)
+        micIcon.set(if (broadcasting) ICON_MIC else ICON_MIC_OFF, if (broadcasting) Color.WHITE else cAccent)
+        micCaption.text = when { !running -> "mic"; broadcasting -> "live"; else -> "go live" }
+        micCaption.setTextColor(if (broadcasting) cDanger else cAccent)
+
+        refreshLists()
+    }
+
+    // the stream this phone is currently part of (its own broadcast, or the latest one heard)
+    private fun currentStream(): StreamState? {
+        if (broadcasting) return rootState
+        val now = SystemClock.elapsedRealtime()
+        val st = streams.values.filter { !it.isRoot }.maxByOrNull { it.lastNewFrameAt } ?: return null
+        return if (now - st.lastNewFrameAt < 20000) st else null
+    }
+
+    private fun note(text: String): TextView = tv(text, 13f, cMuted).apply { setPadding(dp(2), dp(4), dp(2), dp(4)) }
+
+    private fun deviceRow(ep: String, active: Boolean): View {
+        val rowView = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(cBg, 14, cBorder, 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val dot = View(this).apply { background = circle(if (active) cAccent else cInactive) }
+        rowView.addView(dot, LinearLayout.LayoutParams(dp(12), dp(12)))
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(tv(neighbors[ep] ?: "?", 16f, if (active) cText else cMuted, true))
+        texts.addView(tv(idOf[ep] ?: "", 11f, cMuted))
+        rowView.addView(texts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(12) })
+        rowView.layoutParams = lp(MATCH_PARENT, WRAP_CONTENT, bottom = 8)
+        return rowView
+    }
+
+    // Sources: where this phone's audio comes from. Recipients: phones that get audio through it.
+    private fun refreshLists() {
+        if (!::sourcesBox.isInitialized) return
+        sourcesBox.removeAllViews()
+        recipientsBox.removeAllViews()
+        if (!running) {
+            sourcesBox.addView(note("Start a session to see devices."))
+            recipientsBox.addView(note("Start a session to see devices."))
+            return
+        }
+        val st = currentStream()
+
+        // Sources
+        if (isSpeaker) {
+            sourcesBox.addView(note("You are the speaker."))
+        } else if (st != null) {
+            val p = st.parent
+            if (p != null && neighbors.containsKey(p)) sourcesBox.addView(deviceRow(p, true))
+            else sourcesBox.addView(note("Choosing a source..."))
+        } else {
+            sourcesBox.addView(note("Waiting for a speaker."))
+        }
+
+        // Recipients
+        if (neighbors.isEmpty()) {
+            recipientsBox.addView(note("No linked devices yet. Press search on both phones."))
+        } else if (st != null) {
+            val rec = neighbors.keys.filter { it != st.parent && !st.pruned.contains(it) }
+            if (rec.isEmpty()) recipientsBox.addView(note("Nobody is listening through you."))
+            for (ep in rec) recipientsBox.addView(deviceRow(ep, true))
+        } else {
+            recipientsBox.addView(note("Linked devices (their roles show once audio starts):"))
+            for (ep in neighbors.keys) recipientsBox.addView(deviceRow(ep, false))
         }
     }
 
@@ -338,7 +720,7 @@ class MainActivity : Activity() {
 
     private fun showLogs(show: Boolean) {
         logVisible = show
-        mainView.visibility = if (show) View.GONE else View.VISIBLE
+        appView.visibility = if (show) View.GONE else View.VISIBLE
         logPanel.visibility = if (show) View.VISIBLE else View.GONE
         if (show) {
             logText.text = logLines.joinToString("\n") + "\n"
@@ -359,13 +741,18 @@ class MainActivity : Activity() {
         startActivity(Intent.createChooser(send, "Share log"))
     }
 
+    // writes the whole log to a text file and returns a shareable link to it
+    private fun logFileUri(): Pair<String, Uri> {
+        val tag = nameInput.text.toString().filter { it.isLetterOrDigit() }.ifEmpty { "phone" }
+        val f = File(filesDir, "multilinked-log-$tag.txt")
+        f.writeText(logHeader() + logLines.joinToString("\n") + "\n")
+        return Pair(tag, FileProvider.getUriForFile(this, "$packageName.fileprovider", f))
+    }
+
     // Shares the whole log as a text file (no copy-paste size limit)
     private fun shareLogFile() {
         try {
-            val tag = nameInput.text.toString().filter { it.isLetterOrDigit() }.ifEmpty { "phone" }
-            val f = File(filesDir, "multilinked-log-$tag.txt")
-            f.writeText(logHeader() + logLines.joinToString("\n") + "\n")
-            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", f)
+            val (tag, uri) = logFileUri()
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_STREAM, uri)
@@ -376,7 +763,27 @@ class MainActivity : Activity() {
             startActivity(Intent.createChooser(send, "Share log file"))
         } catch (e: Exception) {
             log("could not share the log file: ${e.message}")
-            statusView.text = "Could not share the log file: ${e.message}"
+            Toast.makeText(this, "Could not share the log file: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // Opens an email already addressed to the log address, with the log file attached
+    private fun emailLog() {
+        try {
+            val (tag, uri) = logFileUri()
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "message/rfc822"
+                putExtra(Intent.EXTRA_EMAIL, arrayOf(logEmail))
+                putExtra(Intent.EXTRA_SUBJECT, "multilinked log $tag (${Build.MODEL})")
+                putExtra(Intent.EXTRA_TEXT, "Log from \"$tag\"/$myId, ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}. The log file is attached.")
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("log", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, "Email the log to $logEmail"))
+        } catch (e: Exception) {
+            log("could not open an email app: ${e.message}")
+            Toast.makeText(this, "Could not open an email app. Use File or Text instead.", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -483,7 +890,7 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(code, perms, results)
         if (results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) startSession()
         else {
-            statusView.text = "Permissions denied. Allow them in Settings and press Start again."
+            statusView.text = "Permissions denied. Allow them in Settings and press start again."
             log("Permissions DENIED: ${perms.indices.filter { results.getOrNull(it) != PackageManager.PERMISSION_GRANTED }.joinToString { perms[it].substringAfterLast('.') }}")
         }
     }
@@ -491,16 +898,15 @@ class MainActivity : Activity() {
     // ---------- session + search ----------
 
     private fun startSession() {
-        myName = nameInput.text.toString().trim().ifEmpty { "?" }
-        allowed = allowedInput.text.toString().split(",")
-            .map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        saveSettings()
+        myName = savedName.ifEmpty { "?" }
+        allowed = parseNames(allowedInput.text.toString())
+        blocked = parseNames(blockedInput.text.toString())
         running = true
         groupId = myId
         dropped = 0
         tickCount = 0
-        nameInput.isEnabled = false
-        allowedInput.isEnabled = false
-        log("SESSION start: name \"$myName\"/$myId, group $groupId, role ${if (isSpeaker) "SPEAKER" else "listener"}, allowed ${if (allowed.isEmpty()) "anyone" else allowed.joinToString(",")}")
+        log("SESSION start: name \"$myName\"/$myId, group $groupId, role ${if (isSpeaker) "SPEAKER" else "listener"}, only-link-with ${if (allowed.isEmpty()) "anyone" else allowed.joinToString(",")}, blocked ${if (blocked.isEmpty()) "nobody" else blocked.joinToString(",")}")
         logRadioState()
         refreshButtons()
         updateStatus()
@@ -527,13 +933,12 @@ class MainActivity : Activity() {
         inFlight.clear()
         txStats.clear()
         streams.clear()
+        rootState = null
         rxNew.clear(); rxDup.clear()
         groupId = myId
-        nameInput.isEnabled = true
-        allowedInput.isEnabled = true
         log("SESSION stopped")
         refreshButtons()
-        statusView.text = "Stopped"
+        statusView.text = "Not running"
     }
 
     // The name other phones read before connecting: "deviceId|groupId|name"
@@ -572,8 +977,10 @@ class MainActivity : Activity() {
     }
 
     private fun updateStatus() {
-        val n = if (neighbors.isEmpty()) "none yet" else neighbors.values.joinToString(", ")
-        statusView.text = "Running as $myName | group $groupId | links: $n | ${if (searching) "SEARCHING" else "not searching"} | frames dropped: $dropped"
+        if (running) {
+            statusView.text = "group $groupId | ${neighbors.size} link${if (neighbors.size == 1) "" else "s"} | ${if (searching) "searching" else "not searching"} | frames dropped: $dropped"
+        }
+        refreshLists()
     }
 
     private fun clearStalePending() {
@@ -596,8 +1003,6 @@ class MainActivity : Activity() {
         val p = s.split("|", limit = 3)
         return if (p.size < 3) null else Adv(p[0], p[1], p[2])
     }
-
-    private fun isAllowed(name: String) = allowed.isEmpty() || allowed.contains(name.trim().lowercase())
 
     private fun sendGroupControl(ep: String, type: Int, text: String) {
         val b = text.toByteArray()
@@ -647,9 +1052,10 @@ class MainActivity : Activity() {
             if (adv == null) { log("found $endpointId with unreadable name \"${info.endpointName}\": ignored"); return }
             idOf[endpointId] = adv.id
             val who = "\"${adv.name}\"/${adv.id} (group ${adv.group})"
+            val why = whyNotAllowed(adv.name)
             when {
-                !isAllowed(adv.name) ->
-                    log("found $who: IGNORED, not in my allowed list (${allowed.joinToString(",")})")
+                why != null ->
+                    log("found $who: IGNORED, $why")
                 neighbors.containsKey(endpointId) ->
                     log("found $who: already linked")
                 pending.containsKey(endpointId) ->
@@ -690,7 +1096,8 @@ class MainActivity : Activity() {
             if (adv == null) { rejectRequest(endpointId, "\"${info.endpointName}\"", "unreadable name"); return }
             idOf[endpointId] = adv.id
             val who = "\"${adv.name}\"/${adv.id} (group ${adv.group})"
-            if (!isAllowed(adv.name)) { rejectRequest(endpointId, who, "not in my allowed list"); return }
+            val why = whyNotAllowed(adv.name)
+            if (why != null) { rejectRequest(endpointId, who, why); return }
             if (adv.group == groupId) { rejectRequest(endpointId, who, "same group as mine, would make a loop"); return }
             if (neighbors.size >= maxLinks) { rejectRequest(endpointId, who, "I already have $maxLinks links"); return }
             log("connection with $who initiated: accepting (my group $groupId)")
@@ -829,6 +1236,7 @@ class MainActivity : Activity() {
             st.pruned.remove(from)
             log("GRAFT from ${label(from)} for stream ${hex(sid)}: I will send it to them again")
         }
+        refreshLists()
     }
 
     // Choose the neighbour that delivered the stream in the fewest hops as the one parent
@@ -841,6 +1249,7 @@ class MainActivity : Activity() {
         for (ep in others) sendStreamControl(ep, tPrune, st.sid)
         val heard = st.bestHops.entries.joinToString(", ") { "${label(it.key)}=${it.value}" }
         log("TREE stream ${hex(st.sid)}: parent ${label(parent)} (heard hop counts: $heard); told ${others.size} other neighbour(s) not to send it to me: ${if (others.isEmpty()) "-" else others.joinToString(", ") { label(it) }}")
+        refreshLists()
     }
 
     // Lost the parent: ask every neighbour to send the stream again, then choose again
@@ -855,6 +1264,7 @@ class MainActivity : Activity() {
         st.lastGraftAt = now
         st.lastNewFrameAt = now
         for (ep in neighbors.keys) sendStreamControl(ep, tGraft, st.sid)
+        refreshLists()
     }
 
     // The relay rule, per audio frame: forward it onward (only to neighbours that want it), then play it
@@ -972,6 +1382,7 @@ class MainActivity : Activity() {
         val root = stateFor(sid)
         root.isRoot = true
         root.decided = true
+        rootState = root
         broadcasting = true
         refreshButtons()
         addLine("[you are broadcasting, stream ${hex(sid)}, group $groupId, linked to: ${linkList()}]${if (searching) " (note: still searching)" else ""}")
@@ -1071,10 +1482,97 @@ class MainActivity : Activity() {
         track = null
     }
 
-    // shows a line on the main screen and records it in the log
+    // records an event in the log and shows the latest one under the bar
     private fun addLine(line: String) {
-        chatView.append(line + "\n")
-        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        eventView.text = line
         log(line)
+        refreshLists()
+    }
+}
+
+// ---------- icons drawn in code (no image files needed) ----------
+
+private const val ICON_PLAY = 0
+private const val ICON_STOP = 1
+private const val ICON_SEARCH = 2
+private const val ICON_HOME = 3
+private const val ICON_SETTINGS = 4
+private const val ICON_MIC = 5
+private const val ICON_MIC_OFF = 6
+
+private class IconView(ctx: Context, private var kind: Int, private var tint: Int) : View(ctx) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path = Path()
+
+    fun set(kind: Int, tint: Int) {
+        this.kind = kind
+        this.tint = tint
+        invalidate()
+    }
+
+    override fun onDraw(c: Canvas) {
+        val s = minOf(width, height).toFloat()
+        if (s <= 0f) return
+        c.save()
+        c.translate((width - s) / 2f, (height - s) / 2f)
+        p.color = tint
+        p.strokeCap = Paint.Cap.ROUND
+        p.strokeJoin = Paint.Join.ROUND
+        p.strokeWidth = s * 0.07f
+        p.style = Paint.Style.STROKE
+        when (kind) {
+            ICON_PLAY -> {
+                p.style = Paint.Style.FILL
+                path.reset()
+                path.moveTo(0.37f * s, 0.26f * s)
+                path.lineTo(0.77f * s, 0.5f * s)
+                path.lineTo(0.37f * s, 0.74f * s)
+                path.close()
+                c.drawPath(path, p)
+            }
+            ICON_STOP -> {
+                p.style = Paint.Style.FILL
+                c.drawRoundRect(RectF(0.3f * s, 0.3f * s, 0.7f * s, 0.7f * s), 0.06f * s, 0.06f * s, p)
+            }
+            ICON_SEARCH -> {
+                c.drawCircle(0.44f * s, 0.44f * s, 0.21f * s, p)
+                c.drawLine(0.6f * s, 0.6f * s, 0.78f * s, 0.78f * s, p)
+            }
+            ICON_HOME -> {
+                path.reset()
+                path.moveTo(0.14f * s, 0.5f * s)
+                path.lineTo(0.5f * s, 0.18f * s)
+                path.lineTo(0.86f * s, 0.5f * s)
+                c.drawPath(path, p)
+                path.reset()
+                path.moveTo(0.24f * s, 0.44f * s)
+                path.lineTo(0.24f * s, 0.82f * s)
+                path.lineTo(0.76f * s, 0.82f * s)
+                path.lineTo(0.76f * s, 0.44f * s)
+                c.drawPath(path, p)
+                path.reset()
+                path.moveTo(0.43f * s, 0.82f * s)
+                path.lineTo(0.43f * s, 0.62f * s)
+                path.lineTo(0.57f * s, 0.62f * s)
+                path.lineTo(0.57f * s, 0.82f * s)
+                c.drawPath(path, p)
+            }
+            ICON_SETTINGS -> {
+                for (deg in intArrayOf(0, 60, 120)) {
+                    val a = Math.toRadians(deg.toDouble())
+                    val dx = (cos(a) * 0.32 * s).toFloat()
+                    val dy = (sin(a) * 0.32 * s).toFloat()
+                    c.drawLine(0.5f * s - dx, 0.5f * s - dy, 0.5f * s + dx, 0.5f * s + dy, p)
+                }
+            }
+            ICON_MIC, ICON_MIC_OFF -> {
+                c.drawRoundRect(RectF(0.4f * s, 0.14f * s, 0.6f * s, 0.5f * s), 0.1f * s, 0.1f * s, p)
+                c.drawArc(RectF(0.3f * s, 0.3f * s, 0.7f * s, 0.66f * s), 0f, 180f, false, p)
+                c.drawLine(0.5f * s, 0.66f * s, 0.5f * s, 0.82f * s, p)
+                c.drawLine(0.4f * s, 0.82f * s, 0.6f * s, 0.82f * s, p)
+                if (kind == ICON_MIC_OFF) c.drawLine(0.22f * s, 0.2f * s, 0.78f * s, 0.8f * s, p)
+            }
+        }
+        c.restore()
     }
 }

@@ -17,6 +17,18 @@ One phone is the SPEAKER, the rest LISTEN, in near real time, relayed phone to p
   A middle phone that needs two links has to search twice.
 - "Show logs" opens a timestamped log (Share sends it as text, Clear empties it).
 
+## Screens
+- Home: a speak / listen slider (locked while a session runs), a bar with the start/stop circle on
+  the left and the search circle on the right (in speak mode the middle of the bar is a mic button:
+  tap to go live, tap again to mute), then two cards. Sources shows where this phone's audio comes
+  from; Recipients shows the phones that get audio through it. Both list direct neighbours only,
+  and roles appear once audio starts (before that, linked phones are greyed out under Recipients).
+- Settings: your name (a random 3-letter name is picked on first launch), names to never connect to,
+  an optional "only link with" list for testing, and Show logs. Changes apply the next time you start
+  a session.
+- Logs: Email opens an email already addressed to obefortune2@gmail.com with the log attached
+  (you press send), File and Text share it any other way, Clear empties it.
+
 ## How links and audio work
 - LINKS: every phone carries a group id (shown in the status line and logs). Two phones in the
   same group never link, because that link would close a loop. Linking two groups merges them
