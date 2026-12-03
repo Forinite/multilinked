@@ -5,6 +5,7 @@ import android.app.Activity
 import android.bluetooth.BluetoothManager
 import android.content.ClipData
 import android.content.Context
+import android.content.res.ColorStateList
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Canvas
@@ -13,7 +14,9 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.location.LocationManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -35,6 +38,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -61,8 +65,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
-import kotlin.math.cos
-import kotlin.math.sin
 import kotlin.random.Random
 
 /**
@@ -206,17 +208,20 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("multilinked", Context.MODE_PRIVATE) }
     private var savedName = ""
 
-    // colours
-    private val cBg = Color.parseColor("#F3F6FC")
+    // colours (light theme)
+    private val cBg = Color.parseColor("#F5F7FB")
     private val cWhite = Color.WHITE
-    private val cText = Color.parseColor("#1B2B4B")
-    private val cMuted = Color.parseColor("#6F7F9C")
-    private val cBorder = Color.parseColor("#C5D5F0")
-    private val cAccent = Color.parseColor("#2F6FDE")
-    private val cAccentSoft = Color.parseColor("#DCE8FB")
-    private val cDull = Color.parseColor("#C9D3E6")
-    private val cDanger = Color.parseColor("#E5484D")
-    private val cInactive = Color.parseColor("#A9B6CC")
+    private val cText = Color.parseColor("#0F1B33")
+    private val cMuted = Color.parseColor("#64748B")
+    private val cBorder = Color.parseColor("#E2E8F0")
+    private val cAccent = Color.parseColor("#2563EB")
+    private val cAccentSoft = Color.parseColor("#E8F0FE")
+    private val cTrack = Color.parseColor("#E9EDF4")        // segmented control track, neutral chips
+    private val cField = Color.parseColor("#F8FAFC")        // text field fill
+    private val cDanger = Color.parseColor("#DC2626")
+    private val cSuccess = Color.parseColor("#16A34A")
+    private val cWarn = Color.parseColor("#D97706")
+    private val cInactive = Color.parseColor("#A3AEC2")
 
     // views
     private lateinit var appView: LinearLayout
@@ -246,13 +251,18 @@ class MainActivity : Activity() {
     private lateinit var nameInput: EditText
     private lateinit var blockedInput: EditText
     private lateinit var allowedInput: EditText
-    private lateinit var navHome: FrameLayout
-    private lateinit var navSettings: FrameLayout
+    private lateinit var navHome: NavItem
+    private lateinit var navSettings: NavItem
+    private lateinit var statusDot: View
+    private lateinit var sourcesCount: TextView
+    private lateinit var recipientsCount: TextView
     private var settingsShown = false
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     // ---------- small UI helpers ----------
+
+    private val fontMedium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 
     private fun rounded(fill: Int, radiusDp: Int, strokeColor: Int = 0, strokeDp: Int = 0): GradientDrawable =
         GradientDrawable().apply {
@@ -264,13 +274,28 @@ class MainActivity : Activity() {
     private fun circle(fill: Int): GradientDrawable =
         GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(fill) }
 
+    // touch feedback on top of any rounded background
+    private fun ripple(content: GradientDrawable, radiusDp: Int): Drawable {
+        val mask = GradientDrawable().apply { setColor(Color.WHITE); cornerRadius = dp(radiusDp).toFloat() }
+        return RippleDrawable(ColorStateList.valueOf(0x22000000), content, mask)
+    }
+
+    private fun rippleOval(content: GradientDrawable): Drawable {
+        val mask = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) }
+        return RippleDrawable(ColorStateList.valueOf(0x33000000), content, mask)
+    }
+
+    // "bold" means a clean medium weight; use heading() for titles
     private fun tv(text: String, sp: Float, color: Int, bold: Boolean = false): TextView =
         TextView(this).apply {
             this.text = text
             textSize = sp
             setTextColor(color)
-            if (bold) typeface = Typeface.DEFAULT_BOLD
+            if (bold) typeface = fontMedium
         }
+
+    private fun heading(text: String, sp: Float, color: Int): TextView =
+        tv(text, sp, color).apply { typeface = Typeface.create("sans-serif", Typeface.BOLD) }
 
     private fun lp(w: Int, h: Int, top: Int = 0, bottom: Int = 0): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(w, h).apply { topMargin = dp(top); bottomMargin = dp(bottom) }
@@ -278,6 +303,7 @@ class MainActivity : Activity() {
     private fun circleButton(sizeDp: Int, kind: Int): Pair<FrameLayout, IconView> {
         val icon = IconView(this, kind, Color.WHITE)
         val fl = FrameLayout(this)
+        fl.elevation = dp(3).toFloat()
         fl.addView(icon, FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp)))
         return Pair(fl, icon)
     }
@@ -287,7 +313,13 @@ class MainActivity : Activity() {
             this.text = text
             isAllCaps = false
             setTextColor(textColor)
-            background = rounded(fill, 24)
+            typeface = fontMedium
+            background = ripple(rounded(fill, 14), 14)
+            stateListAnimator = null
+            minHeight = dp(48)
+            minimumHeight = dp(48)
+            minWidth = 0
+            minimumWidth = 0
             textSize = 15f
         }
 
@@ -295,31 +327,120 @@ class MainActivity : Activity() {
         EditText(this).apply {
             setText(text)
             this.hint = hint
+            setHintTextColor(cInactive)
             setSingleLine()
-            textSize = 16f
+            textSize = 15f
             setTextColor(cText)
-            background = rounded(cWhite, 14, cBorder, 2)
+            background = rounded(cField, 12, cBorder, 1)
+            minHeight = dp(48)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
 
     private fun row(vararg views: View): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
-        for (v in views) addView(v, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        for (v in views) addView(v, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+            leftMargin = dp(4); rightMargin = dp(4)
+        })
     }
 
-    // A rounded container with a title: the two lists use the identical card
-    private fun makeCard(title: String): Pair<LinearLayout, LinearLayout> {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(cWhite, 22, cBorder, 2)
-            setPadding(dp(14), dp(12), dp(14), dp(14))
-            minimumHeight = dp(130)
-        }
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        card.addView(tv(title, 15f, cAccent, true))
-        card.addView(box, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
-        return Pair(card, box)
+    // white rounded surface used by every card and settings group
+    private fun surface(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(cWhite, 20, cBorder, 1)
+        elevation = dp(1).toFloat()
+        setPadding(dp(16), dp(16), dp(16), dp(16))
     }
+
+    // logo + title (+ optional subtitle) at the top of a page
+    private fun pageHeader(title: String, subtitle: String, withLogo: Boolean): View {
+        val r = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        if (withLogo) {
+            val logo = ImageView(this).apply {
+                setImageResource(R.drawable.ic_logo)
+                contentDescription = "Multilinked logo"
+            }
+            r.addView(logo, LinearLayout.LayoutParams(dp(46), dp(46)).apply { rightMargin = dp(12) })
+        }
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(heading(title, 22f, cText))
+        if (subtitle.isNotEmpty()) texts.addView(tv(subtitle, 13f, cMuted), lp(WRAP_CONTENT, WRAP_CONTENT, top = 1))
+        r.addView(texts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        return r
+    }
+
+    // A titled card with an item counter: the two device lists use the identical card
+    private fun makeCard(title: String, subtitle: String): Triple<LinearLayout, LinearLayout, TextView> {
+        val card = surface().apply { minimumHeight = dp(120) }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(heading(title, 16f, cText))
+        texts.addView(tv(subtitle, 12f, cMuted), lp(WRAP_CONTENT, WRAP_CONTENT, top = 2))
+        head.addView(texts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        val count = tv("0", 12f, cAccent, true).apply {
+            gravity = Gravity.CENTER
+            background = rounded(cAccentSoft, 12)
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+        }
+        head.addView(count, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        card.addView(head)
+        card.addView(box, lp(MATCH_PARENT, WRAP_CONTENT, top = 12))
+        return Triple(card, box, count)
+    }
+
+    // label + input + helper text inside a settings group
+    private fun addField(parent: LinearLayout, label: String, input: EditText, helper: String, first: Boolean) {
+        parent.addView(tv(label, 14f, cText, true), lp(WRAP_CONTENT, WRAP_CONTENT, top = if (first) 0 else 18))
+        parent.addView(input, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        parent.addView(tv(helper, 12f, cMuted), lp(WRAP_CONTENT, WRAP_CONTENT, top = 6))
+    }
+
+    // one bottom-navigation entry: icon on a pill, label underneath
+    private class NavItem(
+        val cell: LinearLayout, val pill: FrameLayout, val icon: IconView,
+        val label: TextView, val kind: Int
+    )
+
+    private fun navItem(kind: Int, label: String, onClick: () -> Unit): NavItem {
+        val icon = IconView(this, kind, cMuted)
+        val pill = FrameLayout(this)
+        pill.addView(icon, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+        val text = tv(label, 11f, cMuted, true).apply { gravity = Gravity.CENTER }
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, dp(8), 0, dp(8))
+            contentDescription = label
+            setOnClickListener { onClick() }
+        }
+        cell.addView(pill, LinearLayout.LayoutParams(dp(60), dp(30)))
+        cell.addView(text, lp(WRAP_CONTENT, WRAP_CONTENT, top = 2))
+        return NavItem(cell, pill, icon, text, kind)
+    }
+
+    private fun paintNav(item: NavItem, active: Boolean) {
+        item.pill.background = if (active) rounded(cAccentSoft, 15) else null
+        item.icon.set(item.kind, if (active) cAccent else cMuted)
+        item.label.setTextColor(if (active) cAccent else cMuted)
+    }
+
+    // status bar matches the page, navigation bar matches the bottom menu
+    private fun styleSystemBars() {
+        window.statusBarColor = cBg
+        window.navigationBarColor = cWhite
+        window.decorView.systemUiVisibility = window.decorView.systemUiVisibility or
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+    }
+
+    private fun appVersion(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+    } catch (_: Exception) { "" }
 
     // ---------- screens ----------
 
@@ -330,152 +451,177 @@ class MainActivity : Activity() {
         loadSettings()
         buildUi()
         loadPreviousLog()
-        log("App opened. ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), Google Play services ${playServicesVersion()}, device id $myId. Build: new design v1 (group links + tree routing)")
+        log("App opened. ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), Google Play services ${playServicesVersion()}, device id $myId. Build: design v2 (group links + tree routing)")
         refreshButtons()
     }
 
     private fun buildUi() {
+        styleSystemBars()
+
         // ===== home page =====
         val homeCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(24))
+            setPadding(dp(20), dp(20), dp(20), dp(28))
         }
-        homeCol.addView(tv("multilinked", 22f, cText, true))
+        homeCol.addView(pageHeader("multilinked", "Offline live voice relay", true))
 
-        // speak / listen slider: the active half is saturated with white text, the other is duller
-        speakHalf = tv("speak", 17f, Color.WHITE, true).apply {
-            gravity = Gravity.CENTER; setPadding(dp(8), dp(14), dp(8), dp(14))
+        // speak / listen segmented control: the active segment is a raised white pill on a soft track
+        speakHalf = tv("Speak", 15f, cMuted, true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(8), dp(12), dp(8), dp(12))
             setOnClickListener { setRole(true) }
         }
-        listenHalf = tv("listen", 17f, Color.WHITE, true).apply {
-            gravity = Gravity.CENTER; setPadding(dp(8), dp(14), dp(8), dp(14))
+        listenHalf = tv("Listen", 15f, cMuted, true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(8), dp(12), dp(8), dp(12))
             setOnClickListener { setRole(false) }
         }
         sliderBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = rounded(cAccentSoft, 28)
+            background = rounded(cTrack, 16)
             setPadding(dp(4), dp(4), dp(4), dp(4))
         }
-        sliderBox.addView(speakHalf, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(3) })
-        sliderBox.addView(listenHalf, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(3) })
-        homeCol.addView(sliderBox, lp(MATCH_PARENT, WRAP_CONTENT, top = 16))
+        sliderBox.addView(speakHalf, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(2) })
+        sliderBox.addView(listenHalf, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(2) })
+        homeCol.addView(sliderBox, lp(MATCH_PARENT, WRAP_CONTENT, top = 22))
 
         // session bar: [start circle] [centre: status text or mic button] [search circle]
-        val (startFl, startIc) = circleButton(58, ICON_PLAY)
+        val (startFl, startIc) = circleButton(56, ICON_PLAY)
         startCircle = startFl; startIcon = startIc
+        startCircle.contentDescription = "Start or stop the session"
         startCircle.setOnClickListener { if (running) stopSession() else requestPermsThenStart() }
-        startCaption = tv("start", 12f, cAccent, true).apply { gravity = Gravity.CENTER }
+        startCaption = tv("Start", 12f, cAccent, true).apply { gravity = Gravity.CENTER }
         val startGroup = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-            addView(startCircle, LinearLayout.LayoutParams(dp(58), dp(58)))
-            addView(startCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 3))
+            addView(startCircle, LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(startCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 6))
         }
 
-        val (searchFl, searchIc) = circleButton(58, ICON_SEARCH)
+        val (searchFl, searchIc) = circleButton(56, ICON_SEARCH)
         searchCircle = searchFl; searchIcon = searchIc
+        searchCircle.contentDescription = "Search for nearby devices"
         searchCircle.setOnClickListener { if (searching) stopSearch("stopped by you") else startSearch() }
-        searchCaption = tv("search", 12f, cAccent, true).apply { gravity = Gravity.CENTER }
+        searchCaption = tv("Search", 12f, cMuted, true).apply { gravity = Gravity.CENTER }
         val searchGroup = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-            addView(searchCircle, LinearLayout.LayoutParams(dp(58), dp(58)))
-            addView(searchCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 3))
+            addView(searchCircle, LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(searchCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 6))
         }
 
-        val (micFl, micIc) = circleButton(58, ICON_MIC_OFF)
+        val (micFl, micIc) = circleButton(56, ICON_MIC_OFF)
         micCircle = micFl; micIcon = micIc
+        micCircle.contentDescription = "Go live or mute the microphone"
         micCircle.setOnClickListener { if (broadcasting) stopBroadcast() else startBroadcast() }
-        micCaption = tv("mic", 12f, cAccent, true).apply { gravity = Gravity.CENTER }
+        micCaption = tv("Mic", 12f, cMuted, true).apply { gravity = Gravity.CENTER }
         micGroup = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-            addView(micCircle, LinearLayout.LayoutParams(dp(58), dp(58)))
-            addView(micCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 3))
+            addView(micCircle, LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(micCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 6))
         }
-        centerText = tv("Tap start", 15f, cMuted).apply { gravity = Gravity.CENTER }
+        centerText = tv("Tap start", 15f, cMuted, true).apply { gravity = Gravity.CENTER }
         val center = FrameLayout(this)
         center.addView(centerText, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
         center.addView(micGroup, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
 
-        val bar = LinearLayout(this).apply {
+        val bar = surface().apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = rounded(cWhite, 44, cBorder, 2)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = rounded(cWhite, 28, cBorder, 1)
+            elevation = dp(2).toFloat()
+            setPadding(dp(16), dp(16), dp(16), dp(14))
         }
-        bar.addView(startGroup, LinearLayout.LayoutParams(dp(78), WRAP_CONTENT))
-        bar.addView(center, LinearLayout.LayoutParams(0, dp(90), 1f))
-        bar.addView(searchGroup, LinearLayout.LayoutParams(dp(78), WRAP_CONTENT))
-        homeCol.addView(bar, lp(MATCH_PARENT, WRAP_CONTENT, top = 16))
+        bar.addView(startGroup, LinearLayout.LayoutParams(dp(72), WRAP_CONTENT))
+        bar.addView(center, LinearLayout.LayoutParams(0, dp(84), 1f))
+        bar.addView(searchGroup, LinearLayout.LayoutParams(dp(72), WRAP_CONTENT))
+        homeCol.addView(bar, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
 
-        statusView = tv("Not running", 12f, cMuted).apply { gravity = Gravity.CENTER }
-        eventView = tv("", 12f, cText).apply { gravity = Gravity.CENTER }
-        homeCol.addView(statusView, lp(MATCH_PARENT, WRAP_CONTENT, top = 10))
-        homeCol.addView(eventView, lp(MATCH_PARENT, WRAP_CONTENT, top = 2))
+        // status chip (dot + one line) and the latest event underneath
+        statusDot = View(this).apply { background = circle(cInactive) }
+        statusView = tv("Not running", 12f, cMuted, true).apply { gravity = Gravity.CENTER }
+        val statusChip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(cWhite, 16, cBorder, 1)
+            setPadding(dp(12), dp(7), dp(14), dp(7))
+        }
+        statusChip.addView(statusDot, LinearLayout.LayoutParams(dp(8), dp(8)).apply { rightMargin = dp(8) })
+        statusChip.addView(statusView, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        val statusWrap = LinearLayout(this).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        statusWrap.addView(statusChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        homeCol.addView(statusWrap, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
+
+        eventView = tv("", 12f, cMuted).apply { gravity = Gravity.CENTER }
+        homeCol.addView(eventView, lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
 
         // two identical cards: where audio comes from, and who gets it from this phone
-        val (srcCard, srcBox) = makeCard("Sources")
-        val (recCard, recBox) = makeCard("Recipients")
+        val (srcCard, srcBox, srcCount) = makeCard("Sources", "Where your audio comes from")
+        val (recCard, recBox, recCount) = makeCard("Recipients", "Phones listening through you")
         sourcesBox = srcBox; recipientsBox = recBox
-        homeCol.addView(srcCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 16))
-        homeCol.addView(recCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
+        sourcesCount = srcCount; recipientsCount = recCount
+        homeCol.addView(srcCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 18))
+        homeCol.addView(recCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 12))
 
-        homePage = ScrollView(this).apply { addView(homeCol) }
+        homePage = ScrollView(this).apply { addView(homeCol); isVerticalScrollBarEnabled = false }
 
         // ===== settings page =====
         val sCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(24))
+            setPadding(dp(20), dp(20), dp(20), dp(28))
         }
-        sCol.addView(tv("Settings", 22f, cText, true))
+        sCol.addView(pageHeader("Settings", "Changes apply the next time you start a session", false))
 
-        sCol.addView(tv("Your name", 15f, cAccent, true), lp(WRAP_CONTENT, WRAP_CONTENT, top = 18))
+        val profileCard = surface()
         nameInput = styledEdit(savedName, "Your name")
-        sCol.addView(nameInput, lp(MATCH_PARENT, WRAP_CONTENT, top = 6))
-        sCol.addView(tv("This is what other phones see. A random 3-letter name was picked for you.", 12f, cMuted),
-            lp(WRAP_CONTENT, WRAP_CONTENT, top = 4))
+        addField(profileCard, "Your name", nameInput,
+            "This is what other phones see. A random 3-letter name was picked for you.", true)
+        sCol.addView(profileCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 20))
 
-        sCol.addView(tv("Never connect to these names", 15f, cAccent, true), lp(WRAP_CONTENT, WRAP_CONTENT, top = 18))
+        val linkCard = surface()
         blockedInput = styledEdit(prefs.getString("blocked", "") ?: "", "e.g. KIM, TEO")
-        sCol.addView(blockedInput, lp(MATCH_PARENT, WRAP_CONTENT, top = 6))
-        sCol.addView(tv("Separate names with commas. Blocking a name blocks every phone using it.", 12f, cMuted),
-            lp(WRAP_CONTENT, WRAP_CONTENT, top = 4))
-
-        sCol.addView(tv("Only link with (for testing)", 15f, cAccent, true), lp(WRAP_CONTENT, WRAP_CONTENT, top = 18))
-        allowedInput = styledEdit(prefs.getString("allowed", "") ?: "", "empty = anyone")
-        sCol.addView(allowedInput, lp(MATCH_PARENT, WRAP_CONTENT, top = 6))
-        sCol.addView(tv("If you fill this in, this phone links only with these names. Handy for building a chain in one room.", 12f, cMuted),
-            lp(WRAP_CONTENT, WRAP_CONTENT, top = 4))
+        addField(linkCard, "Never connect to these names", blockedInput,
+            "Separate names with commas. Blocking a name blocks every phone using it.", true)
+        allowedInput = styledEdit(prefs.getString("allowed", "") ?: "", "Empty = anyone")
+        addField(linkCard, "Only link with (for testing)", allowedInput,
+            "If you fill this in, this phone links only with these names. Handy for building a chain in one room.", false)
+        sCol.addView(linkCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
 
         val saveBtn = styledButton("Save settings", cAccent, Color.WHITE)
         saveBtn.setOnClickListener { saveSettings(); Toast.makeText(this, "Saved. Applies the next time you start a session.", Toast.LENGTH_LONG).show() }
-        sCol.addView(saveBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 22))
+        sCol.addView(saveBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 20))
 
         val logsBtn = styledButton("Show logs", cAccentSoft, cAccent)
         logsBtn.setOnClickListener { showLogs(true) }
         sCol.addView(logsBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 10))
 
-        settingsPage = ScrollView(this).apply { addView(sCol); visibility = View.GONE }
+        // about
+        val about = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        about.addView(ImageView(this).apply { setImageResource(R.drawable.ic_logo) },
+            LinearLayout.LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(10) })
+        val aboutText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        aboutText.addView(tv("Multilinked", 13f, cText, true))
+        val ver = appVersion()
+        aboutText.addView(tv(if (ver.isEmpty()) "Offline live voice relay" else "Version $ver  ·  Offline live voice relay", 12f, cMuted))
+        about.addView(aboutText)
+        val aboutWrap = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        aboutWrap.addView(about)
+        sCol.addView(aboutWrap, lp(MATCH_PARENT, WRAP_CONTENT, top = 28))
+
+        settingsPage = ScrollView(this).apply { addView(sCol); visibility = View.GONE; isVerticalScrollBarEnabled = false }
 
         // ===== bottom navigation: home and settings =====
-        val homeNavIcon = IconView(this, ICON_HOME, cAccent)
-        navHome = FrameLayout(this).apply {
-            addView(homeNavIcon, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
-            setOnClickListener { showPage(false) }
-        }
-        val settingsNavIcon = IconView(this, ICON_SETTINGS, cAccent)
-        navSettings = FrameLayout(this).apply {
-            addView(settingsNavIcon, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
-            setOnClickListener { showPage(true) }
-        }
-        val nav = LinearLayout(this).apply {
+        navHome = navItem(ICON_HOME, "Home") { showPage(false) }
+        navSettings = navItem(ICON_SETTINGS, "Settings") { showPage(true) }
+        val navRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = rounded(cWhite, 0, cBorder, 1)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setBackgroundColor(cWhite)
         }
-        for (cellView in listOf(navHome, navSettings)) {
-            val cellBox = LinearLayout(this).apply { gravity = Gravity.CENTER }
-            cellBox.addView(cellView, LinearLayout.LayoutParams(dp(56), dp(56)))
-            nav.addView(cellBox, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        }
+        navRow.addView(navHome.cell, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        navRow.addView(navSettings.cell, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        val divider = View(this).apply { setBackgroundColor(cBorder) }
+        val nav = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        nav.addView(divider, LinearLayout.LayoutParams(MATCH_PARENT, dp(1)))
+        nav.addView(navRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         val content = FrameLayout(this)
         content.addView(homePage, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -491,7 +637,7 @@ class MainActivity : Activity() {
         logPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(cBg)
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(16), dp(16), dp(16), dp(16))
             visibility = View.GONE
         }
         val backBtn = styledButton("Back", cAccentSoft, cAccent).apply { setOnClickListener { showLogs(false) } }
@@ -509,9 +655,18 @@ class MainActivity : Activity() {
             textSize = 11f; typeface = Typeface.MONOSPACE; setTextColor(cText); setTextIsSelectable(true)
         }
         logScroll = ScrollView(this).apply { addView(logText) }
-        logPanel.addView(row(backBtn, clearBtn), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        logPanel.addView(row(emailBtn, fileBtn, textBtn), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        logPanel.addView(logScroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        val logCard = surface().apply { setPadding(dp(12), dp(12), dp(12), dp(12)) }
+        logCard.addView(logScroll, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        val logTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        logTop.addView(heading("Logs", 22f, cText), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        logPanel.addView(logTop, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        logPanel.addView(row(backBtn, clearBtn), lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
+        logPanel.addView(row(emailBtn, fileBtn, textBtn), lp(MATCH_PARENT, WRAP_CONTENT, top = 8))
+        logPanel.addView(logCard, lp(MATCH_PARENT, 0, top = 14).apply { weight = 1f })
 
         val root = FrameLayout(this)
         root.setBackgroundColor(cBg)
@@ -525,8 +680,8 @@ class MainActivity : Activity() {
         settingsShown = settings
         homePage.visibility = if (settings) View.GONE else View.VISIBLE
         settingsPage.visibility = if (settings) View.VISIBLE else View.GONE
-        navHome.background = if (!settings) circle(cAccentSoft) else null
-        navSettings.background = if (settings) circle(cAccentSoft) else null
+        paintNav(navHome, !settings)
+        paintNav(navSettings, settings)
     }
 
     private fun setRole(speaker: Boolean) {
@@ -592,39 +747,57 @@ class MainActivity : Activity() {
 
     // ---------- keeping the screen up to date ----------
 
+    private fun styleSegment(v: TextView, active: Boolean) {
+        v.background = if (active) rounded(cWhite, 12) else null
+        v.elevation = if (active) dp(2).toFloat() else 0f
+        v.setTextColor(if (active) cText else cMuted)
+    }
+
+    private fun refreshStatusDot() {
+        if (!::statusDot.isInitialized) return
+        val c = when {
+            !running -> cInactive
+            neighbors.isNotEmpty() -> cSuccess
+            searching -> cWarn
+            else -> cAccent
+        }
+        statusDot.background = circle(c)
+    }
+
     private fun refreshButtons() {
         if (!::startCircle.isInitialized) return
-        // slider: active half saturated with white text, the other duller
-        speakHalf.background = rounded(if (isSpeaker) cAccent else cDull, 24)
-        speakHalf.setTextColor(if (isSpeaker) Color.WHITE else cMuted)
-        listenHalf.background = rounded(if (!isSpeaker) cAccent else cDull, 24)
-        listenHalf.setTextColor(if (!isSpeaker) Color.WHITE else cMuted)
+        // segmented control: the active segment is raised, the other one stays flat
+        styleSegment(speakHalf, isSpeaker)
+        styleSegment(listenHalf, !isSpeaker)
         sliderBox.alpha = if (running) 0.65f else 1f
 
         // start / stop
-        startCircle.background = circle(if (running) cDanger else cAccent)
+        startCircle.background = rippleOval(circle(if (running) cDanger else cAccent))
         startIcon.set(if (running) ICON_STOP else ICON_PLAY, Color.WHITE)
-        startCaption.text = if (running) "stop" else "start"
+        startCaption.text = if (running) "Stop" else "Start"
         startCaption.setTextColor(if (running) cDanger else cAccent)
 
         // search
         searchCircle.isEnabled = running
         searchCircle.alpha = if (running) 1f else 0.4f
-        searchCircle.background = circle(if (searching) cAccent else cAccentSoft)
+        searchCircle.background = rippleOval(circle(if (searching) cAccent else cAccentSoft))
         searchIcon.set(ICON_SEARCH, if (searching) Color.WHITE else cAccent)
-        searchCaption.text = if (searching) "searching" else "search"
+        searchCaption.text = if (searching) "Searching" else "Search"
+        searchCaption.setTextColor(if (searching) cAccent else cMuted)
 
         // centre of the bar: mic button when speaking, a short note when listening
         micGroup.visibility = if (isSpeaker) View.VISIBLE else View.GONE
         centerText.visibility = if (isSpeaker) View.GONE else View.VISIBLE
         centerText.text = if (running) "Listening" else "Tap start"
+        centerText.setTextColor(if (running) cText else cMuted)
         micCircle.isEnabled = running && isSpeaker
         micCircle.alpha = if (running) 1f else 0.4f
-        micCircle.background = circle(if (broadcasting) cDanger else cAccentSoft)
+        micCircle.background = rippleOval(circle(if (broadcasting) cDanger else cAccentSoft))
         micIcon.set(if (broadcasting) ICON_MIC else ICON_MIC_OFF, if (broadcasting) Color.WHITE else cAccent)
-        micCaption.text = when { !running -> "mic"; broadcasting -> "live"; else -> "go live" }
-        micCaption.setTextColor(if (broadcasting) cDanger else cAccent)
+        micCaption.text = when { !running -> "Mic"; broadcasting -> "Live"; else -> "Go live" }
+        micCaption.setTextColor(if (broadcasting) cDanger else if (running) cAccent else cMuted)
 
+        refreshStatusDot()
         refreshLists()
     }
 
@@ -636,21 +809,38 @@ class MainActivity : Activity() {
         return if (now - st.lastNewFrameAt < 20000) st else null
     }
 
-    private fun note(text: String): TextView = tv(text, 13f, cMuted).apply { setPadding(dp(2), dp(4), dp(2), dp(4)) }
+    // friendly empty state, centred inside a card
+    private fun note(text: String): TextView =
+        tv(text, 13f, cMuted).apply { gravity = Gravity.CENTER; setPadding(dp(8), dp(14), dp(8), dp(14)) }
 
-    private fun deviceRow(ep: String, active: Boolean): View {
+    // one device: initial avatar, name + id, and a small role chip
+    private fun deviceRow(ep: String, active: Boolean, role: String): View {
+        val name = neighbors[ep] ?: "?"
         val rowView = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = rounded(cBg, 14, cBorder, 1)
+            background = rounded(cBg, 14)
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
-        val dot = View(this).apply { background = circle(if (active) cAccent else cInactive) }
-        rowView.addView(dot, LinearLayout.LayoutParams(dp(12), dp(12)))
+        val avatar = TextView(this).apply {
+            this.text = name.trim().take(1).uppercase(Locale.getDefault()).ifEmpty { "?" }
+            gravity = Gravity.CENTER
+            textSize = 15f
+            typeface = fontMedium
+            setTextColor(if (active) cAccent else cMuted)
+            background = circle(if (active) cAccentSoft else cTrack)
+        }
+        rowView.addView(avatar, LinearLayout.LayoutParams(dp(38), dp(38)))
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        texts.addView(tv(neighbors[ep] ?: "?", 16f, if (active) cText else cMuted, true))
-        texts.addView(tv(idOf[ep] ?: "", 11f, cMuted))
+        texts.addView(tv(name, 15f, if (active) cText else cMuted, true))
+        val id = idOf[ep] ?: ""
+        if (id.isNotEmpty()) texts.addView(tv(id, 11f, cMuted))
         rowView.addView(texts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(12) })
+        val chip = tv(role, 11f, if (active) cAccent else cMuted, true).apply {
+            background = rounded(if (active) cAccentSoft else cTrack, 10)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        rowView.addView(chip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         rowView.layoutParams = lp(MATCH_PARENT, WRAP_CONTENT, bottom = 8)
         return rowView
     }
@@ -663,17 +853,23 @@ class MainActivity : Activity() {
         if (!running) {
             sourcesBox.addView(note("Start a session to see devices."))
             recipientsBox.addView(note("Start a session to see devices."))
+            sourcesCount.text = "0"
+            recipientsCount.text = "0"
             return
         }
         val st = currentStream()
+        var srcN = 0
+        var recN = 0
 
         // Sources
         if (isSpeaker) {
             sourcesBox.addView(note("You are the speaker."))
         } else if (st != null) {
             val p = st.parent
-            if (p != null && neighbors.containsKey(p)) sourcesBox.addView(deviceRow(p, true))
-            else sourcesBox.addView(note("Choosing a source..."))
+            if (p != null && neighbors.containsKey(p)) {
+                sourcesBox.addView(deviceRow(p, true, "Source"))
+                srcN = 1
+            } else sourcesBox.addView(note("Choosing a source..."))
         } else {
             sourcesBox.addView(note("Waiting for a speaker."))
         }
@@ -684,11 +880,15 @@ class MainActivity : Activity() {
         } else if (st != null) {
             val rec = neighbors.keys.filter { it != st.parent && !st.pruned.contains(it) }
             if (rec.isEmpty()) recipientsBox.addView(note("Nobody is listening through you."))
-            for (ep in rec) recipientsBox.addView(deviceRow(ep, true))
+            for (ep in rec) recipientsBox.addView(deviceRow(ep, true, "Listening"))
+            recN = rec.size
         } else {
-            recipientsBox.addView(note("Linked devices (their roles show once audio starts):"))
-            for (ep in neighbors.keys) recipientsBox.addView(deviceRow(ep, false))
+            recipientsBox.addView(note("Linked devices. Their roles show once audio starts."))
+            for (ep in neighbors.keys) recipientsBox.addView(deviceRow(ep, false, "Linked"))
+            recN = neighbors.size
         }
+        sourcesCount.text = srcN.toString()
+        recipientsCount.text = recN.toString()
     }
 
     // ---------- logging ----------
@@ -978,8 +1178,15 @@ class MainActivity : Activity() {
 
     private fun updateStatus() {
         if (running) {
-            statusView.text = "group $groupId | ${neighbors.size} link${if (neighbors.size == 1) "" else "s"} | ${if (searching) "searching" else "not searching"} | frames dropped: $dropped"
+            val n = neighbors.size
+            val parts = ArrayList<String>()
+            parts.add("$n link${if (n == 1) "" else "s"}")
+            parts.add(if (searching) "Searching" else "Idle")
+            parts.add("group $groupId")
+            if (dropped > 0) parts.add("$dropped dropped")
+            statusView.text = parts.joinToString("  ·  ")
         }
+        refreshStatusDot()
         refreshLists()
     }
 
@@ -1518,7 +1725,7 @@ private class IconView(ctx: Context, private var kind: Int, private var tint: In
         p.color = tint
         p.strokeCap = Paint.Cap.ROUND
         p.strokeJoin = Paint.Join.ROUND
-        p.strokeWidth = s * 0.07f
+        p.strokeWidth = s * 0.08f
         p.style = Paint.Style.STROKE
         when (kind) {
             ICON_PLAY -> {
@@ -1558,12 +1765,12 @@ private class IconView(ctx: Context, private var kind: Int, private var tint: In
                 c.drawPath(path, p)
             }
             ICON_SETTINGS -> {
-                for (deg in intArrayOf(0, 60, 120)) {
-                    val a = Math.toRadians(deg.toDouble())
-                    val dx = (cos(a) * 0.32 * s).toFloat()
-                    val dy = (sin(a) * 0.32 * s).toFloat()
-                    c.drawLine(0.5f * s - dx, 0.5f * s - dy, 0.5f * s + dx, 0.5f * s + dy, p)
-                }
+                // three sliders with round knobs
+                val ys = floatArrayOf(0.27f, 0.5f, 0.73f)
+                val ks = floatArrayOf(0.66f, 0.34f, 0.58f)
+                for (i in 0..2) c.drawLine(0.16f * s, ys[i] * s, 0.84f * s, ys[i] * s, p)
+                p.style = Paint.Style.FILL
+                for (i in 0..2) c.drawCircle(ks[i] * s, ys[i] * s, 0.085f * s, p)
             }
             ICON_MIC, ICON_MIC_OFF -> {
                 c.drawRoundRect(RectF(0.4f * s, 0.14f * s, 0.6f * s, 0.5f * s), 0.1f * s, 0.1f * s, p)

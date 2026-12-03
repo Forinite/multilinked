@@ -16,7 +16,9 @@
         android:usesPermissionFlags="neverForLocation" />
 
     <application
-        android:label="multilinked"
+        android:label="Multilinked"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
         <activity
             android:name=".MainActivity"

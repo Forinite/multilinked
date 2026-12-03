@@ -1,4 +1,4 @@
-# multilinked (Android proof of concept, live one-way voice)
+# Multilinked (Android proof of concept, live one-way voice)
 
 One phone is the SPEAKER, the rest LISTEN, in near real time, relayed phone to phone.
 
@@ -48,3 +48,10 @@ One phone is the SPEAKER, the rest LISTEN, in near real time, relayed phone to p
 | 2     | B    | A,C            | Listener |
 | 3     | C    | B,D            | Listener |
 | 4     | D    | C              | Listener |
+
+## Branding and design
+- Logo: three linked nodes, the first one wrapped in a broadcast ring (one speaker, voice relayed down the chain).
+  Launcher icon is an adaptive vector icon (with a themed monochrome layer for Android 13+) in
+  app/src/main/res/drawable (ic_launcher_*) and mipmap-anydpi-v26. The in-app logo is drawable/ic_logo.xml.
+- UI colours live in the "colours" block at the top of MainActivity.kt (accent #2563EB).
+- Home keeps the same structure: header, speak/listen control, start / mic / search bar, status, Sources, Recipients.
