@@ -1,0 +1,32 @@
+name: Build iOS (compile check)
+
+on:
+  push:
+    branches: [main, master]
+    paths: ["ios/**", ".github/workflows/build-ios.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate the Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      # Compiles for the simulator without code signing. This proves the code builds; it does not make an
+      # installable app. To run on a real iPhone, open ios/Multilinked.xcodeproj in Xcode (see README).
+      - name: Build for the iOS Simulator
+        working-directory: ios
+        run: |
+          xcodebuild build \
+            -project Multilinked.xcodeproj \
+            -scheme Multilinked \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO

@@ -89,6 +89,10 @@ class MainActivity : Activity() {
     private val myId = UUID.randomUUID().toString().take(6)
     private var groupId = myId                                // changes as groups merge / split
     private lateinit var client: ConnectionsClient
+    private lateinit var ble: BleLink                          // Bluetooth LE link to iPhones (Nearby does not exist on iOS)
+    private var bleEnabled = true                              // Settings switch "iPhone support"
+    private class BleState { var gotInfo = false; var sentAccept = false; var gotAccept = false; var name = "" }
+    private val bleStates = HashMap<String, BleState>()        // BLE links that are connected but not yet fully linked
 
     private val neighbors = mutableMapOf<String, String>()    // endpointId -> device name
     private val idOf = HashMap<String, String>()              // endpointId -> device id (for logs)
@@ -111,6 +115,8 @@ class MainActivity : Activity() {
     private val tGraft = 3
     private val tHello = 4                                    // "my group is X" (sent right after linking)
     private val tGroup = 5                                    // "the group is now X" (passed through the tree)
+    private val tInfo = 6                                     // BLE links only: "id|group|name" (replaces the Nearby advertisement)
+    private val tAccept = 7                                   // BLE links only: "I accept this link" (replaces Nearby's accept step)
 
     // audio: 480 samples (60 ms) -> 480 mu-law bytes on the wire, 960 bytes of PCM16 locally
     private val sampleRate = 8000
@@ -448,10 +454,12 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         client = Nearby.getConnectionsClient(this)
+        ble = BleLink(this, handler, bleHost)
         loadSettings()
+        bleEnabled = prefs.getBoolean("ble", true)
         buildUi()
         loadPreviousLog()
-        log("App opened. ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), Google Play services ${playServicesVersion()}, device id $myId. Build: design v2 (group links + tree routing)")
+        log("App opened. ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), Google Play services ${playServicesVersion()}, device id $myId. Build: design v2 (group links + tree routing + iPhone BLE link ${if (bleEnabled) "ON" else "OFF"})")
         refreshButtons()
     }
 
@@ -582,6 +590,17 @@ class MainActivity : Activity() {
         addField(linkCard, "Only link with (for testing)", allowedInput,
             "If you fill this in, this phone links only with these names. Handy for building a chain in one room.", false)
         sCol.addView(linkCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
+
+        val bleBtn = styledButton("", cAccentSoft, cAccent)
+        fun paintBle() { bleBtn.text = if (bleEnabled) "iPhone support (Bluetooth LE): ON" else "iPhone support (Bluetooth LE): OFF" }
+        paintBle()
+        bleBtn.setOnClickListener {
+            bleEnabled = !bleEnabled
+            prefs.edit().putBoolean("ble", bleEnabled).apply()
+            paintBle()
+            Toast.makeText(this, "Applies the next time you search. Android-to-Android links are not affected.", Toast.LENGTH_LONG).show()
+        }
+        sCol.addView(bleBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
 
         val saveBtn = styledButton("Save settings", cAccent, Color.WHITE)
         saveBtn.setOnClickListener { saveSettings(); Toast.makeText(this, "Saved. Applies the next time you start a session.", Toast.LENGTH_LONG).show() }
@@ -1124,6 +1143,8 @@ class MainActivity : Activity() {
         stopTrack()
         running = false                     // set first so closing links are not logged as problems
         client.stopAllEndpoints()
+        ble.stopAll()
+        bleStates.clear()
         neighbors.clear()
         idOf.clear()
         pending.clear()
@@ -1161,6 +1182,8 @@ class MainActivity : Activity() {
             .addOnSuccessListener { log("discovery started") }
             .addOnFailureListener { log("discovery FAILED: ${describe(it)}"); statusView.text = "Discovery failed: ${describe(it)}" }
 
+        if (bleEnabled) ble.startSearch()
+
         handler.postDelayed(searchTimeout, searchSeconds * 1000L)
         updateStatus()
     }
@@ -1171,6 +1194,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(searchTimeout)
         client.stopAdvertising()
         client.stopDiscovery()
+        ble.stopSearch()
         log("SEARCH stop: $reason")
         refreshButtons()
         updateStatus()
@@ -1199,6 +1223,7 @@ class MainActivity : Activity() {
             pending.remove(id)
             groupAtConnect.remove(id)
             log("connection attempt with $lab never finished after 15 s: cleared")
+            if (ble.isBle(id)) ble.disconnect(id)
         }
     }
 
@@ -1217,7 +1242,7 @@ class MainActivity : Activity() {
         buf.put(type.toByte())
         buf.put(b.size.toByte())
         buf.put(b)
-        client.sendPayload(ep, Payload.fromBytes(buf.array()))
+        sendRaw(ep, buf.array())
     }
 
     private fun readText(bytes: ByteArray): String = String(bytes, 2, bytes[1].toInt() and 0xFF)
@@ -1241,7 +1266,7 @@ class MainActivity : Activity() {
             // Same group before linking: this link closes a loop. Keep the network a tree by closing it.
             loopLinks.add(from)
             log("LOOP: ${label(from)} was already in my group, so this link makes a loop. Closing it.")
-            if (myId > (idOf[from] ?: "")) client.disconnectFromEndpoint(from)
+            if (myId > (idOf[from] ?: "")) disconnectEp(from)
         } else if (theirGroup < groupId) {
             setGroup(theirGroup, "merged with ${label(from)}", from)
         }
@@ -1297,6 +1322,21 @@ class MainActivity : Activity() {
         client.rejectConnection(endpointId)
     }
 
+    // A link (Nearby or Bluetooth LE) is fully set up on both sides
+    private fun linkUp(endpointId: String, name: String) {
+        neighbors[endpointId] = name
+        addLine("[linked with ${label(endpointId)}] (now ${neighbors.size} link${if (neighbors.size == 1) "" else "s"})")
+        sendGroupControl(endpointId, tHello, groupAtConnect[endpointId] ?: groupId)
+        // A new neighbour during a live stream: tell it not to send us that stream
+        val now = SystemClock.elapsedRealtime()
+        for (st in streams.values) {
+            if (!st.isRoot && st.parent != null && now - st.lastNewFrameAt < 5000) {
+                sendStreamControl(endpointId, tPrune, st.sid)
+            }
+        }
+        stopSearch("linked with ${label(endpointId)}")
+    }
+
     private val connectionCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
             val adv = parse(info.endpointName)
@@ -1319,17 +1359,7 @@ class MainActivity : Activity() {
             pendingSince.remove(endpointId)
             val code = result.status.statusCode
             if (result.status.isSuccess && name != null) {
-                neighbors[endpointId] = name
-                addLine("[linked with ${label(endpointId)}] (now ${neighbors.size} link${if (neighbors.size == 1) "" else "s"})")
-                sendGroupControl(endpointId, tHello, groupAtConnect[endpointId] ?: groupId)
-                // A new neighbour during a live stream: tell it not to send us that stream
-                val now = SystemClock.elapsedRealtime()
-                for (st in streams.values) {
-                    if (!st.isRoot && st.parent != null && now - st.lastNewFrameAt < 5000) {
-                        sendStreamControl(endpointId, tPrune, st.sid)
-                    }
-                }
-                stopSearch("linked with ${label(endpointId)}")
+                linkUp(endpointId, name)
             } else {
                 groupAtConnect.remove(endpointId)
                 log("connection with ${name ?: label(endpointId)} FAILED: code $code (${ConnectionsStatusCodes.getStatusCodeString(code)})")
@@ -1362,6 +1392,79 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------- iPhone links over Bluetooth LE ----------
+    // Nearby does a handshake (name/group check, both sides accept) before a link counts.
+    // Over BLE the same handshake is done with two packets: INFO ("id|group|name") then ACCEPT.
+
+    private val bleHost = object : BleLink.Host {
+        override fun bleLog(msg: String) = log("BLE: $msg")
+
+        override fun bleMayConnect(): Boolean =
+            running && searching && neighbors.size + bleStates.size < maxLinks
+
+        override fun bleUp(ep: String) {
+            bleStates[ep] = BleState()
+            pendingSince[ep] = SystemClock.elapsedRealtime()
+            sendGroupControl(ep, tInfo, "$myId|$groupId|$myName")
+        }
+
+        override fun blePacket(ep: String, bytes: ByteArray) = dispatchPacket(ep, bytes)
+
+        override fun bleClosed(ep: String) {
+            bleStates.remove(ep)
+            pending.remove(ep)
+            pendingSince.remove(ep)
+            connectionCallback.onDisconnected(ep)       // same clean-up as a dropped Nearby link
+        }
+    }
+
+    private fun bleReject(ep: String, who: String, why: String) {
+        log("BLE link with $who: REJECTED ($why)")
+        ble.disconnect(ep)
+    }
+
+    private fun bleHandleInfo(ep: String, text: String) {
+        val st = bleStates[ep] ?: return
+        if (st.gotInfo) return
+        val adv = parse(text)
+        if (adv == null) { bleReject(ep, "\"$text\"", "unreadable info"); return }
+        idOf[ep] = adv.id
+        val who = "\"${adv.name}\"/${adv.id} (group ${adv.group}, iPhone)"
+        val why = whyNotAllowed(adv.name)
+        when {
+            why != null -> bleReject(ep, who, why)
+            adv.group == groupId -> bleReject(ep, who, "same group as mine, would make a loop")
+            neighbors.size >= maxLinks -> bleReject(ep, who, "I already have $maxLinks links")
+            neighbors.keys.any { it != ep && idOf[it] == adv.id } -> bleReject(ep, who, "already linked with that device")
+            else -> {
+                log("BLE link with $who initiated: accepting (my group $groupId)")
+                st.gotInfo = true
+                st.name = adv.name
+                pending[ep] = adv.name
+                groupAtConnect[ep] = groupId             // remembered before any hello can arrive
+                sendRaw(ep, byteArrayOf(tAccept.toByte()))
+                st.sentAccept = true
+                bleMaybeFinish(ep)
+            }
+        }
+    }
+
+    private fun bleHandleAccept(ep: String) {
+        val st = bleStates[ep] ?: return
+        st.gotAccept = true
+        bleMaybeFinish(ep)
+    }
+
+    private fun bleMaybeFinish(ep: String) {
+        val st = bleStates[ep] ?: return
+        if (!(st.gotInfo && st.sentAccept && st.gotAccept)) return
+        bleStates.remove(ep)
+        pending.remove(ep)
+        pendingSince.remove(ep)
+        linkUp(ep, st.name)
+        updateStatus()
+    }
+
     // ---------- packets ----------
     // audio: [type 1][streamId 4][frame number 4][hops 1][nameLen 1][name][mu-law audio]
     // prune/graft: [type 1][streamId 4]
@@ -1386,23 +1489,38 @@ class MainActivity : Activity() {
         val b = ByteBuffer.allocate(5)
         b.put(type.toByte())
         b.putInt(sid)
-        client.sendPayload(ep, Payload.fromBytes(b.array()))
+        sendRaw(ep, b.array())
+    }
+
+    // One entry point for every incoming packet, whichever link (Nearby or BLE) it came from
+    private fun dispatchPacket(endpointId: String, bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        try {
+            when (bytes[0].toInt() and 0xFF) {
+                tAudio -> handleAudio(bytes, endpointId)
+                tPrune, tGraft -> handleStreamControl(bytes, endpointId)
+                tHello -> handleHello(endpointId, readText(bytes))
+                tGroup -> handleGroup(endpointId, readText(bytes))
+                tInfo -> bleHandleInfo(endpointId, readText(bytes))
+                tAccept -> bleHandleAccept(endpointId)
+            }
+        } catch (e: Exception) {
+            log("bad packet from ${label(endpointId)}: ${e.message}")
+        }
+    }
+
+    private fun sendRaw(ep: String, bytes: ByteArray) {
+        if (ble.isBle(ep)) ble.send(ep, bytes) else client.sendPayload(ep, Payload.fromBytes(bytes))
+    }
+
+    private fun disconnectEp(ep: String) {
+        if (ble.isBle(ep)) ble.disconnect(ep) else client.disconnectFromEndpoint(ep)
     }
 
     private val payloadCallback = object : PayloadCallback() {
         override fun onPayloadReceived(endpointId: String, payload: Payload) {
             val bytes = payload.asBytes() ?: return
-            if (bytes.isEmpty()) return
-            try {
-                when (bytes[0].toInt() and 0xFF) {
-                    tAudio -> handleAudio(bytes, endpointId)
-                    tPrune, tGraft -> handleStreamControl(bytes, endpointId)
-                    tHello -> handleHello(endpointId, readText(bytes))
-                    tGroup -> handleGroup(endpointId, readText(bytes))
-                }
-            } catch (e: Exception) {
-                log("bad packet from ${label(endpointId)}: ${e.message}")
-            }
+            dispatchPacket(endpointId, bytes)
         }
 
         // A sent frame has left the queue: free a slot for that link and record how long it took
@@ -1532,6 +1650,12 @@ class MainActivity : Activity() {
             if (endpoint == except) continue
             val ls = txStats.getOrPut(endpoint) { LinkStats() }
             if (st != null && st.pruned.contains(endpoint)) { ls.skipped++; continue }
+            if (ble.isBle(endpoint)) {
+                if (ble.backlog(endpoint) >= maxInFlight) { dropped++; ls.dropped++; continue }
+                ls.sent++
+                ble.send(endpoint, packet)
+                continue
+            }
             val waiting = inFlight.values.count { it.first == endpoint }
             if (waiting >= maxInFlight) { dropped++; ls.dropped++; continue }   // link is behind: drop
             val payload = Payload.fromBytes(packet)

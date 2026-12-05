@@ -55,3 +55,44 @@ One phone is the SPEAKER, the rest LISTEN, in near real time, relayed phone to p
   app/src/main/res/drawable (ic_launcher_*) and mipmap-anydpi-v26. The in-app logo is drawable/ic_logo.xml.
 - UI colours live in the "colours" block at the top of MainActivity.kt (accent #2563EB).
 - Home keeps the same structure: header, speak/listen control, start / mic / search bar, status, Sources, Recipients.
+
+## iPhone support (new)
+
+iPhones can now be part of the same chain as Android phones. **Nothing about Android-to-Android
+linking changed**: those links still use Nearby Connections exactly as before.
+
+Why a second link type: Google Nearby Connections does not exist on iOS, and Apple's own
+peer-to-peer framework cannot talk to Android. So Android <-> iPhone links use Bluetooth LE, with the
+same packets (hello, group, prune/graft, mu-law audio) split into BLE-sized fragments.
+
+How it works
+- An iPhone advertises a Multilinked BLE service and runs a small GATT server. An Android phone
+  scans for it and connects as the BLE *central* (Android never advertises over BLE).
+  Two iPhones link the same way; the one with the smaller device id connects.
+- Because there is no Nearby handshake, BLE links do their own: both sides send `INFO`
+  ("id|group|name"), run the same checks (blocked names, same group = loop, max 5 links), then send
+  `ACCEPT`. After that, the normal HELLO / group / tree logic applies unchanged.
+- Android code: `BleLink.kt` (new) plus small hooks in `MainActivity.kt` (`sendRaw`, `dispatchPacket`,
+  `linkUp`, and the `ble*` handshake functions). Settings has an "iPhone support (Bluetooth LE)"
+  switch; turn it OFF to get exactly the old behaviour.
+- iOS code is in `ios/` (SwiftUI): `Transport.swift` (BLE), `Mesh.swift` (the same group/tree logic
+  ported from Kotlin), `AudioIO.swift`, `Views.swift`.
+
+Building the iOS app (needs a Mac with Xcode 15+ and an Apple ID)
+1. `brew install xcodegen`, then in the `ios/` folder run `xcodegen generate`.
+2. Open `ios/Multilinked.xcodeproj`, select the Multilinked target > Signing & Capabilities, pick your
+   Team, and change the bundle identifier if Xcode asks.
+3. Plug in an iPhone and press Run. Allow Bluetooth and Microphone when asked.
+   (Bluetooth does not work in the iOS Simulator.)
+The `build-ios` GitHub workflow only checks that the code compiles for the simulator (no signing).
+
+Use on iPhone: keep the app open with the screen on (it does this automatically while a session is
+running). Both phones must be searching at the same time, as on Android.
+
+Known limits
+- BLE is slower than Nearby. Audio is 64 kbit/s, which BLE can carry, but a link between an iPhone
+  and a phone far away or with interference may drop frames more than Nearby does. Check the STATS
+  lines in the log ("dropped", "missing").
+- Search keeps running only while the app is in the foreground (iOS does not advertise names in the
+  background).
+- Android: searching now also scans BLE, which uses a little more battery during the 30 s search.

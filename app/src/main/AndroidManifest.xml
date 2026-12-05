@@ -15,6 +15,9 @@
         android:name="android.permission.NEARBY_WIFI_DEVICES"
         android:usesPermissionFlags="neverForLocation" />
 
+    <!-- BLE is only used to reach iPhones; Android-to-Android links use Nearby -->
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+
     <application
         android:label="Multilinked"
         android:icon="@mipmap/ic_launcher"

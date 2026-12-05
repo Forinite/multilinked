@@ -1,0 +1,31 @@
+# XcodeGen spec: generates Multilinked.xcodeproj  (run `xcodegen generate` in this folder, see README)
+name: Multilinked
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+targets:
+  Multilinked:
+    type: application
+    platform: iOS
+    sources:
+      - Multilinked
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.multilinked
+        PRODUCT_NAME: Multilinked
+        MARKETING_VERSION: "0.2"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Multilinked
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Multilinked links to nearby phones over Bluetooth to relay live voice without internet."
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "The speaker's microphone is relayed live to nearby phones."
