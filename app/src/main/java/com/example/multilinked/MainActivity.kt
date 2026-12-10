@@ -2,18 +2,21 @@ package com.example.multilinked
 
 import android.Manifest
 import android.app.Activity
+import android.app.Dialog
 import android.bluetooth.BluetoothManager
 import android.content.ClipData
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -32,6 +35,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
+import android.view.Window
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
@@ -59,6 +63,10 @@ import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.integration.android.IntentIntegrator
+import com.google.zxing.qrcode.QRCodeWriter
 import java.io.File
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
@@ -79,7 +87,10 @@ import kotlin.random.Random
  * neighbours that have not pruned it. If the parent drops or no new frames arrive for 0.8 s
  * the phone sends GRAFT and picks a parent again.
  *
- * SCREENS: Home (speak/listen slider, start + search bar, Sources and Recipients lists) and
+ * QR LINKING: one phone shows a code ("ML1|a|id|name"), the other scans it and links only to
+ * that phone, over the same Nearby / BLE links as a normal search.
+ *
+ * SCREENS: Home (speak/listen slider, start + search bar, QR buttons, Sources and Recipients lists) and
  * Settings (name, blocked names, optional "only link with" list, logs).
  */
 class MainActivity : Activity() {
@@ -108,6 +119,14 @@ class MainActivity : Activity() {
     private var isSpeaker = false
     private val searchSeconds = 30
     private val maxLinks = 5
+
+    // QR linking
+    private val qrSeconds = 60                                // longer than a search: the other person has to scan
+    private var qrHosting = false                             // my code is on screen
+    private var qrTarget: String? = null                      // device id from the code I scanned
+    private var qrTargetIos = false
+    private var qrDialog: Dialog? = null
+    private var afterStart: (() -> Unit)? = null              // QR action waiting for the session to start
 
     // packet types
     private val tAudio = 1
@@ -177,7 +196,10 @@ class MainActivity : Activity() {
     private val endRunnable = Runnable {
         if (track != null) { stopTrack(); addLine("[speaker stopped]") }
     }
-    private val searchTimeout = Runnable { stopSearch("timed out after $searchSeconds s") }
+    private val searchTimeout = Runnable {
+        if (qrTarget != null) toast("Could not connect. Keep the code open on the other phone and scan again.")
+        stopSearch("timed out")
+    }
     private val tick = object : Runnable {
         override fun run() {
             if (!running) return
@@ -368,7 +390,7 @@ class MainActivity : Activity() {
                 setImageResource(R.drawable.ic_logo)
                 contentDescription = "Multilinked logo"
             }
-            r.addView(logo, LinearLayout.LayoutParams(dp(46), dp(46)).apply { rightMargin = dp(12) })
+            r.addView(logo, LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(12) })
         }
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(heading(title, 22f, cText))
@@ -416,7 +438,7 @@ class MainActivity : Activity() {
     private fun navItem(kind: Int, label: String, onClick: () -> Unit): NavItem {
         val icon = IconView(this, kind, cMuted)
         val pill = FrameLayout(this)
-        pill.addView(icon, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+        pill.addView(icon, FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER))
         val text = tv(label, 11f, cMuted, true).apply { gravity = Gravity.CENTER }
         val cell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -492,36 +514,36 @@ class MainActivity : Activity() {
         homeCol.addView(sliderBox, lp(MATCH_PARENT, WRAP_CONTENT, top = 22))
 
         // session bar: [start circle] [centre: status text or mic button] [search circle]
-        val (startFl, startIc) = circleButton(56, ICON_PLAY)
+        val (startFl, startIc) = circleButton(48, ICON_PLAY)
         startCircle = startFl; startIcon = startIc
         startCircle.contentDescription = "Start or stop the session"
-        startCircle.setOnClickListener { if (running) stopSession() else requestPermsThenStart() }
+        startCircle.setOnClickListener { if (running) stopSession() else { afterStart = null; requestPermsThenStart() } }
         startCaption = tv("Start", 12f, cAccent, true).apply { gravity = Gravity.CENTER }
         val startGroup = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-            addView(startCircle, LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(startCircle, LinearLayout.LayoutParams(dp(48), dp(48)))
             addView(startCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 6))
         }
 
-        val (searchFl, searchIc) = circleButton(56, ICON_SEARCH)
+        val (searchFl, searchIc) = circleButton(48, ICON_SEARCH)
         searchCircle = searchFl; searchIcon = searchIc
         searchCircle.contentDescription = "Search for nearby devices"
         searchCircle.setOnClickListener { if (searching) stopSearch("stopped by you") else startSearch() }
         searchCaption = tv("Search", 12f, cMuted, true).apply { gravity = Gravity.CENTER }
         val searchGroup = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-            addView(searchCircle, LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(searchCircle, LinearLayout.LayoutParams(dp(48), dp(48)))
             addView(searchCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 6))
         }
 
-        val (micFl, micIc) = circleButton(56, ICON_MIC_OFF)
+        val (micFl, micIc) = circleButton(48, ICON_MIC_OFF)
         micCircle = micFl; micIcon = micIc
         micCircle.contentDescription = "Go live or mute the microphone"
         micCircle.setOnClickListener { if (broadcasting) stopBroadcast() else startBroadcast() }
         micCaption = tv("Mic", 12f, cMuted, true).apply { gravity = Gravity.CENTER }
         micGroup = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-            addView(micCircle, LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(micCircle, LinearLayout.LayoutParams(dp(48), dp(48)))
             addView(micCaption, lp(WRAP_CONTENT, WRAP_CONTENT, top = 6))
         }
         centerText = tv("Tap start", 15f, cMuted, true).apply { gravity = Gravity.CENTER }
@@ -534,12 +556,18 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             background = rounded(cWhite, 28, cBorder, 1)
             elevation = dp(2).toFloat()
-            setPadding(dp(16), dp(16), dp(16), dp(14))
+            setPadding(dp(16), dp(14), dp(16), dp(12))
         }
         bar.addView(startGroup, LinearLayout.LayoutParams(dp(72), WRAP_CONTENT))
-        bar.addView(center, LinearLayout.LayoutParams(0, dp(84), 1f))
+        bar.addView(center, LinearLayout.LayoutParams(0, dp(72), 1f))
         bar.addView(searchGroup, LinearLayout.LayoutParams(dp(72), WRAP_CONTENT))
         homeCol.addView(bar, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
+
+        // link by QR code: show mine, or scan someone else's
+        homeCol.addView(row(
+            qrButton(ICON_QR, "My code") { showMyCode() },
+            qrButton(ICON_SCAN, "Scan code") { openScanner() }
+        ), lp(MATCH_PARENT, WRAP_CONTENT, top = 10))
 
         // status chip (dot + one line) and the latest event underneath
         statusDot = View(this).apply { background = circle(cInactive) }
@@ -849,7 +877,7 @@ class MainActivity : Activity() {
             setTextColor(if (active) cAccent else cMuted)
             background = circle(if (active) cAccentSoft else cTrack)
         }
-        rowView.addView(avatar, LinearLayout.LayoutParams(dp(38), dp(38)))
+        rowView.addView(avatar, LinearLayout.LayoutParams(dp(34), dp(34)))
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(tv(name, 15f, if (active) cText else cMuted, true))
         val id = idOf[ep] ?: ""
@@ -1109,6 +1137,7 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(code, perms, results)
         if (results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) startSession()
         else {
+            afterStart = null
             statusView.text = "Permissions denied. Allow them in Settings and press start again."
             log("Permissions DENIED: ${perms.indices.filter { results.getOrNull(it) != PackageManager.PERMISSION_GRANTED }.joinToString { perms[it].substringAfterLast('.') }}")
         }
@@ -1131,7 +1160,9 @@ class MainActivity : Activity() {
         updateStatus()
         handler.postDelayed(tick, 2000)
         handler.postDelayed(watch, 400)
-        startSearch()
+        val qrAction = afterStart
+        afterStart = null
+        if (qrAction != null) qrAction() else startSearch()
     }
 
     private fun stopSession() {
@@ -1170,21 +1201,29 @@ class MainActivity : Activity() {
         if (!running || searching) return
         searching = true
         refreshButtons()
-        log("SEARCH start as group $groupId (auto-stops at first new link or after $searchSeconds s). Both phones must be searching to find each other.")
+        // A normal search does everything. Showing a code: be findable only. Scanned a code: only look.
+        val target = qrTarget
+        val seconds = if (qrHosting || target != null) qrSeconds else searchSeconds
+        val mode = when { qrHosting -> ", showing my QR code"; target != null -> ", looking for scanned device $target"; else -> "" }
+        log("SEARCH start as group $groupId$mode (auto-stops at first new link or after $seconds s)")
 
-        val adv = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
-        client.startAdvertising(advName(), serviceId, connectionCallback, adv)
-            .addOnSuccessListener { log("advertising started") }
-            .addOnFailureListener { log("advertising FAILED: ${describe(it)}"); statusView.text = "Advertising failed: ${describe(it)}" }
+        if (target == null) {
+            val adv = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+            client.startAdvertising(advName(), serviceId, connectionCallback, adv)
+                .addOnSuccessListener { log("advertising started") }
+                .addOnFailureListener { log("advertising FAILED: ${describe(it)}"); statusView.text = "Advertising failed: ${describe(it)}" }
+        }
 
-        val disc = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
-        client.startDiscovery(serviceId, discoveryCallback, disc)
-            .addOnSuccessListener { log("discovery started") }
-            .addOnFailureListener { log("discovery FAILED: ${describe(it)}"); statusView.text = "Discovery failed: ${describe(it)}" }
+        if (!qrHosting && (target == null || !qrTargetIos)) {
+            val disc = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+            client.startDiscovery(serviceId, discoveryCallback, disc)
+                .addOnSuccessListener { log("discovery started") }
+                .addOnFailureListener { log("discovery FAILED: ${describe(it)}"); statusView.text = "Discovery failed: ${describe(it)}" }
+        }
 
-        if (bleEnabled) ble.startSearch()
+        if (bleEnabled && (target == null || qrTargetIos)) ble.startSearch()
 
-        handler.postDelayed(searchTimeout, searchSeconds * 1000L)
+        handler.postDelayed(searchTimeout, seconds * 1000L)
         updateStatus()
     }
 
@@ -1195,6 +1234,10 @@ class MainActivity : Activity() {
         client.stopAdvertising()
         client.stopDiscovery()
         ble.stopSearch()
+        qrHosting = false
+        qrTarget = null
+        qrDialog?.dismiss()
+        qrDialog = null
         log("SEARCH stop: $reason")
         refreshButtons()
         updateStatus()
@@ -1276,6 +1319,116 @@ class MainActivity : Activity() {
         if (g != groupId) setGroup(g, "told by ${label(from)}", from)
     }
 
+    // ---------- QR linking ----------
+
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+    // runs the action now, or after starting a session
+    private fun inSession(action: () -> Unit) {
+        if (running) action() else { afterStart = action; requestPermsThenStart() }
+    }
+
+    private fun showMyCode() = inSession {
+        if (neighbors.size >= maxLinks) toast("This phone already has $maxLinks links.")
+        else {
+            stopSearch("showing my QR code")
+            qrHosting = true
+            startSearch()
+            showQrDialog("ML1|a|$myId|$myName")
+        }
+    }
+
+    private fun showQrDialog(text: String) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = rounded(cWhite, 24)
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+        }
+        box.addView(heading(myName, 18f, cText))
+        box.addView(tv("Scan this with the other phone", 13f, cMuted), lp(WRAP_CONTENT, WRAP_CONTENT, top = 2))
+        val image = ImageView(this).apply {
+            setImageBitmap(qrBitmap(text, dp(240)))
+            contentDescription = "QR code for linking to this phone"
+        }
+        box.addView(image, LinearLayout.LayoutParams(dp(240), dp(240)).apply { topMargin = dp(12) })
+        val close = styledButton("Close", cAccentSoft, cAccent)
+        box.addView(close, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
+
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setContentView(box)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        close.setOnClickListener { dialog.dismiss() }
+        // closing the code by hand ends the search; stopSearch clears qrHosting before it dismisses
+        dialog.setOnDismissListener { if (qrHosting) stopSearch("code closed") }
+        qrDialog = dialog
+        dialog.show()
+    }
+
+    private fun qrBitmap(text: String, size: Int): Bitmap {
+        val hints = mapOf(EncodeHintType.CHARACTER_SET to "UTF-8", EncodeHintType.MARGIN to 1)
+        val m = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
+        val px = IntArray(m.width * m.height) { if (m.get(it % m.width, it / m.width)) cText else Color.WHITE }
+        return Bitmap.createBitmap(px, m.width, m.height, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun openScanner() {
+        if (neighbors.size >= maxLinks) { toast("This phone already has $maxLinks links."); return }
+        IntentIntegrator(this)
+            .setCaptureActivity(ScanActivity::class.java)
+            .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+            .setPrompt("Point at the code on the other phone")
+            .setBeepEnabled(false)
+            .setOrientationLocked(true)
+            .initiateScan()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
+        if (result != null) result.contents?.let { handleScanned(it) }
+        else @Suppress("DEPRECATION") super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun handleScanned(text: String) {
+        val p = text.split("|", limit = 4)
+        if (p.size < 4 || p[0] != "ML1") { toast("That is not a Multilinked code."); return }
+        val ios = p[1] == "i"
+        val id = p[2]
+        val name = p[3]
+        if (!running) {                       // the checks below read the settings
+            blocked = parseNames(blockedInput.text.toString())
+            allowed = parseNames(allowedInput.text.toString())
+        }
+        val why = whyNotAllowed(name)
+        if (id == myId) return
+        if (why != null) { toast("Cannot link with $name: $why."); return }
+        if (ios && !bleEnabled) { toast("Turn on iPhone support in Settings to link with an iPhone."); return }
+        inSession {
+            if (idOf.any { it.value == id && neighbors.containsKey(it.key) }) toast("Already linked with $name.")
+            else {
+                stopSearch("scanned a QR code")
+                qrTarget = id
+                qrTargetIos = ios
+                startSearch()
+                toast("Connecting to $name...")
+            }
+        }
+    }
+
+    private fun qrButton(kind: Int, label: String, onClick: () -> Unit): View =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = ripple(rounded(cWhite, 14, cBorder, 1), 14)
+            minimumHeight = dp(44)
+            contentDescription = label
+            setOnClickListener { onClick() }
+            addView(IconView(context, kind, cAccent), LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(8) })
+            addView(tv(label, 13f, cText, true))
+        }
+
     // ---------- discovery + connections ----------
 
     private val discoveryCallback = object : EndpointDiscoveryCallback() {
@@ -1285,6 +1438,9 @@ class MainActivity : Activity() {
             idOf[endpointId] = adv.id
             val who = "\"${adv.name}\"/${adv.id} (group ${adv.group})"
             val why = whyNotAllowed(adv.name)
+            val target = qrTarget
+            if (target != null && adv.id != target) { log("found $who: not the scanned device"); return }
+            if (target != null && adv.group == groupId) toast("${adv.name} is already in your chain.")
             when {
                 why != null ->
                     log("found $who: IGNORED, $why")
@@ -1296,7 +1452,7 @@ class MainActivity : Activity() {
                     log("found $who: SKIPPED, already in my group, linking would make a loop")
                 neighbors.size >= maxLinks ->
                     log("found $who: SKIPPED, I already have $maxLinks links")
-                myId < adv.id -> {
+                target != null || myId < adv.id -> {
                     log("found $who: I start the connection")
                     pending[endpointId] = adv.name
                     pendingSince[endpointId] = SystemClock.elapsedRealtime()
@@ -1402,6 +1558,12 @@ class MainActivity : Activity() {
         override fun bleMayConnect(): Boolean =
             running && searching && neighbors.size + bleStates.size < maxLinks
 
+        // after scanning an iPhone's code, skip iPhones that advertise another id
+        override fun bleWants(name: String?): Boolean {
+            val target = qrTarget ?: return true
+            return name == null || !name.startsWith("ML") || name == "ML$target"
+        }
+
         override fun bleUp(ep: String) {
             bleStates[ep] = BleState()
             pendingSince[ep] = SystemClock.elapsedRealtime()
@@ -1431,7 +1593,9 @@ class MainActivity : Activity() {
         idOf[ep] = adv.id
         val who = "\"${adv.name}\"/${adv.id} (group ${adv.group}, iPhone)"
         val why = whyNotAllowed(adv.name)
+        val target = qrTarget
         when {
+            target != null && adv.id != target -> bleReject(ep, who, "not the scanned device")
             why != null -> bleReject(ep, who, why)
             adv.group == groupId -> bleReject(ep, who, "same group as mine, would make a loop")
             neighbors.size >= maxLinks -> bleReject(ep, who, "I already have $maxLinks links")
@@ -1830,6 +1994,8 @@ private const val ICON_HOME = 3
 private const val ICON_SETTINGS = 4
 private const val ICON_MIC = 5
 private const val ICON_MIC_OFF = 6
+private const val ICON_QR = 7
+private const val ICON_SCAN = 8
 
 private class IconView(ctx: Context, private var kind: Int, private var tint: Int) : View(ctx) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1849,7 +2015,7 @@ private class IconView(ctx: Context, private var kind: Int, private var tint: In
         p.color = tint
         p.strokeCap = Paint.Cap.ROUND
         p.strokeJoin = Paint.Join.ROUND
-        p.strokeWidth = s * 0.08f
+        p.strokeWidth = s * 0.07f
         p.style = Paint.Style.STROKE
         when (kind) {
             ICON_PLAY -> {
@@ -1902,6 +2068,22 @@ private class IconView(ctx: Context, private var kind: Int, private var tint: In
                 c.drawLine(0.5f * s, 0.66f * s, 0.5f * s, 0.82f * s, p)
                 c.drawLine(0.4f * s, 0.82f * s, 0.6f * s, 0.82f * s, p)
                 if (kind == ICON_MIC_OFF) c.drawLine(0.22f * s, 0.2f * s, 0.78f * s, 0.8f * s, p)
+            }
+            ICON_QR -> {
+                // three finder squares and a few data dots
+                for ((x, y) in listOf(0.14f to 0.14f, 0.58f to 0.14f, 0.14f to 0.58f))
+                    c.drawRoundRect(RectF(x * s, y * s, (x + 0.28f) * s, (y + 0.28f) * s), 0.05f * s, 0.05f * s, p)
+                p.style = Paint.Style.FILL
+                for ((x, y) in listOf(0.62f to 0.62f, 0.82f to 0.62f, 0.72f to 0.72f, 0.62f to 0.82f, 0.82f to 0.82f))
+                    c.drawCircle(x * s, y * s, 0.055f * s, p)
+            }
+            ICON_SCAN -> {
+                // viewfinder corners with a scan line
+                for ((x, dx) in listOf(0.16f to 0.2f, 0.84f to -0.2f)) for ((y, dy) in listOf(0.16f to 0.2f, 0.84f to -0.2f)) {
+                    c.drawLine(x * s, y * s, (x + dx) * s, y * s, p)
+                    c.drawLine(x * s, y * s, x * s, (y + dy) * s, p)
+                }
+                c.drawLine(0.28f * s, 0.5f * s, 0.72f * s, 0.5f * s, p)
             }
         }
         c.restore()

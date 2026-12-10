@@ -42,6 +42,7 @@ class BleLink(private val ctx: Context, private val handler: Handler, private va
     interface Host {
         fun bleLog(msg: String)
         fun bleMayConnect(): Boolean                      // searching, and there is room for another link
+        fun bleWants(name: String?): Boolean              // false = not the phone whose QR code was scanned
         fun bleUp(ep: String)                             // link is usable: send your info packet now
         fun blePacket(ep: String, bytes: ByteArray)
         fun bleClosed(ep: String)                         // only called for links that were up
@@ -92,7 +93,8 @@ class BleLink(private val ctx: Context, private val handler: Handler, private va
     private val scanCb = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val dev = result.device
-            handler.post { found(dev) }
+            val name = result.scanRecord?.deviceName          // iPhones advertise "ML" + device id
+            handler.post { found(dev, name) }
         }
         override fun onScanFailed(errorCode: Int) {
             handler.post { host.bleLog("scan FAILED, code $errorCode (iPhone links unavailable, Android links are not affected)") }
@@ -131,11 +133,11 @@ class BleLink(private val ctx: Context, private val handler: Handler, private va
         for (l in links.values.toList()) close(l, "session stopped")
     }
 
-    private fun found(dev: BluetoothDevice) {
+    private fun found(dev: BluetoothDevice, name: String?) {
         val ep = PREFIX + dev.address
         if (links.containsKey(ep)) return
         if ((cooldownUntil[dev.address] ?: 0L) > SystemClock.elapsedRealtime()) return
-        if (!host.bleMayConnect()) return
+        if (!host.bleMayConnect() || !host.bleWants(name)) return
         // one connection attempt at a time: simultaneous connects are unreliable on many phones
         if (links.values.any { !it.up }) return
         host.bleLog("found an iPhone ($ep): connecting")

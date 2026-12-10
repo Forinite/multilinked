@@ -17,6 +17,12 @@ One phone is the SPEAKER, the rest LISTEN, in near real time, relayed phone to p
   A middle phone that needs two links has to search twice.
 - "Show logs" opens a timestamped log (Share sends it as text, Clear empties it).
 
+## Link by QR code
+Tap "My code" on one phone and "Scan code" on the other. The two link directly, with no need to press Search.
+A session starts automatically (with the Speak / Listen choice already selected) if none is running.
+The code holds only the phone's temporary id and name. The same rules as a search still apply (blocked names,
+"only link with", no loops, max 5 links). Works offline, between any mix of Android and iPhone.
+
 ## Screens
 - Home: a speak / listen slider (locked while a session runs), a bar with the start/stop circle on
   the left and the search circle on the right (in speak mode the middle of the bar is a mic button:

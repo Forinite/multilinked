@@ -28,4 +28,5 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
         INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Multilinked links to nearby phones over Bluetooth to relay live voice without internet."
+        INFOPLIST_KEY_NSCameraUsageDescription: "The camera scans another phone's QR code to link with it."
         INFOPLIST_KEY_NSMicrophoneUsageDescription: "The speaker's microphone is relayed live to nearby phones."

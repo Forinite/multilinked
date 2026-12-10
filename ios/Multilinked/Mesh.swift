@@ -53,6 +53,13 @@ final class Mesh: NSObject, ObservableObject, TransportDelegate {
     @Published var blockedField = ""
     @Published var allowedField = ""
     @Published var banner: String? = nil
+    @Published var showingCode = false                     // my QR code is on screen
+
+    // ---------- QR linking ----------
+    private let qrSeconds = 60.0                           // longer than a search: the other person has to scan
+    private var qrTarget: String?                          // device id from the code I scanned
+    private var qrTargetIos = false
+    private var afterStart: (() -> Void)?                  // QR action waiting for the session to start
 
     // ---------- identity + settings ----------
     let myId = String(UUID().uuidString.lowercased().prefix(6))   // 6 hex characters, same shape as on Android
@@ -209,6 +216,11 @@ final class Mesh: NSObject, ObservableObject, TransportDelegate {
 
     func toggleSession() {
         if running { stopSession(); return }
+        afterStart = nil
+        requestStart()
+    }
+
+    private func requestStart() {
         if isSpeaker && !AudioIO.micGranted {
             AudioIO.requestMic { [weak self] _ in self?.startSession() }   // starts anyway; the mic button explains if it was refused
         } else {
@@ -243,7 +255,9 @@ final class Mesh: NSObject, ObservableObject, TransportDelegate {
         updateStatus()
         tickTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.onTick() }
         watchTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in self?.onWatch() }
-        startSearch()
+        let qrAction = afterStart
+        afterStart = nil
+        if let a = qrAction { a() } else { startSearch() }
     }
 
     private func stopSession() {
@@ -270,11 +284,20 @@ final class Mesh: NSObject, ObservableObject, TransportDelegate {
     private func startSearch() {
         guard running, !searching else { return }
         searching = true
-        log("SEARCH start as group \(groupId) (auto-stops at first new link or after \(Int(searchSeconds)) s). Both phones must be searching to find each other.")
-        transport.startSearch()
+        // A normal search does everything. Showing a code: be findable only. Scanned a code: look for that phone
+        // (an Android cannot be connected to from here, so advertise and let it connect to us).
+        let qr = showingCode || qrTarget != nil
+        let seconds = qr ? qrSeconds : searchSeconds
+        let mode = showingCode ? ", showing my QR code" : (qrTarget.map { ", looking for scanned device \($0)" } ?? "")
+        log("SEARCH start as group \(groupId)\(mode) (auto-stops at first new link or after \(Int(seconds)) s)")
+        transport.startSearch(scan: !showingCode && (qrTarget == nil || qrTargetIos),
+                              advertise: qrTarget == nil || !qrTargetIos,
+                              target: qrTarget)
         searchTimer?.invalidate()
-        searchTimer = Timer.scheduledTimer(withTimeInterval: searchSeconds, repeats: false) { [weak self] _ in
-            self?.stopSearch("timed out after \(Int(self?.searchSeconds ?? 30)) s")
+        searchTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            if self.qrTarget != nil { self.banner = "Could not connect. Keep the code open on the other phone and scan again." }
+            self.stopSearch("timed out")
         }
         updateStatus()
     }
@@ -284,6 +307,8 @@ final class Mesh: NSObject, ObservableObject, TransportDelegate {
         searching = false
         searchTimer?.invalidate(); searchTimer = nil
         transport.stopSearch()
+        showingCode = false
+        qrTarget = nil
         log("SEARCH stop: \(reason)")
         updateStatus()
     }
@@ -330,6 +355,50 @@ final class Mesh: NSObject, ObservableObject, TransportDelegate {
             pending.removeValue(forKey: id)
             groupAtConnect.removeValue(forKey: id)
             transport.disconnect(id)
+        }
+    }
+
+    // ---------- QR linking ----------
+
+    var myCode: String { "ML1|i|\(myId)|\(myName)" }
+    var shownName: String { myName }
+
+    // runs the action now, or after starting a session
+    private func inSession(_ action: @escaping () -> Void) {
+        if running { action() } else { afterStart = action; requestStart() }
+    }
+
+    func showMyCode() {
+        inSession { [weak self] in
+            guard let self = self else { return }
+            if self.neighbors.count >= self.maxLinks { self.banner = "This phone already has \(self.maxLinks) links."; return }
+            self.stopSearch("showing my QR code")
+            self.showingCode = true
+            self.startSearch()
+        }
+    }
+
+    func codeClosed() {
+        if showingCode { stopSearch("code closed") }
+        showingCode = false
+    }
+
+    func handleScanned(_ text: String) {
+        let p = text.split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+        guard p.count == 4, p[0] == "ML1" else { banner = "That is not a Multilinked code."; return }
+        let (ios, id, name) = (p[1] == "i", p[2], p[3])
+        if id == myId { return }
+        if !running { allowed = parseNames(allowedField); blocked = parseNames(blockedField) }   // the check reads the settings
+        if let why = whyNotAllowed(name) { banner = "Cannot link with \(name): \(why)."; return }
+        inSession { [weak self] in
+            guard let self = self else { return }
+            if self.neighbors.count >= self.maxLinks { self.banner = "This phone already has \(self.maxLinks) links."; return }
+            if self.neighbors.keys.contains(where: { self.idOf[$0] == id }) { self.banner = "Already linked with \(name)."; return }
+            self.stopSearch("scanned a QR code")
+            self.qrTarget = id
+            self.qrTargetIos = ios
+            self.startSearch()
+            self.addLine("[connecting to \(name)...]")
         }
     }
 
@@ -409,6 +478,8 @@ final class Mesh: NSObject, ObservableObject, TransportDelegate {
         let (id, group, name) = (parts[0], parts[1], parts[2])
         idOf[ep] = id
         let who = "\"\(name)\"/\(id) (group \(group))"
+        if let t = qrTarget, id != t { reject(ep, who, "not the scanned device"); return }
+        if qrTarget != nil && group == groupId { banner = "\(name) is already in your chain." }
         if let why = whyNotAllowed(name) { reject(ep, who, why); return }
         if group == groupId { reject(ep, who, "same group as mine, would make a loop"); return }
         if neighbors.count >= maxLinks { reject(ep, who, "I already have \(maxLinks) links"); return }

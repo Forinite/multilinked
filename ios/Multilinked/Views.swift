@@ -68,7 +68,7 @@ struct LogoView: View {
                 ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)), with: .color(Theme.accent))
             }
         }
-        .frame(width: 44, height: 44)
+        .frame(width: 38, height: 38)
     }
 }
 
@@ -113,8 +113,8 @@ struct CircleButton: View {
         Button(action: action) {
             VStack(spacing: 6) {
                 ZStack {
-                    Circle().fill(fill).frame(width: 56, height: 56)
-                    Image(systemName: icon).font(.system(size: 22, weight: .semibold)).foregroundColor(tint)
+                    Circle().fill(fill).frame(width: 48, height: 48)
+                    Image(systemName: icon).font(.system(size: 18, weight: .medium)).foregroundColor(tint)
                 }
                 Text(caption).font(.system(size: 12, weight: .semibold)).foregroundColor(captionColor)
             }
@@ -132,7 +132,7 @@ struct DeviceRowView: View {
             Text(row.name.trimmingCharacters(in: .whitespaces).prefix(1).uppercased())
                 .font(.system(size: 15, weight: .medium))
                 .foregroundColor(row.active ? Theme.accent : Theme.muted)
-                .frame(width: 38, height: 38)
+                .frame(width: 34, height: 34)
                 .background(Circle().fill(row.active ? Theme.accentSoft : Theme.track))
             VStack(alignment: .leading, spacing: 1) {
                 Text(row.name).font(.system(size: 15, weight: .semibold)).foregroundColor(row.active ? Theme.text : Theme.muted)
@@ -184,6 +184,8 @@ struct DevicesCard: View {
 
 struct HomeView: View {
     @EnvironmentObject var mesh: Mesh
+    @State private var showScanner = false
+    @State private var scanned: String?
 
     private var dotColor: Color {
         if !mesh.running { return Theme.inactive }
@@ -241,6 +243,13 @@ struct HomeView: View {
                 .overlay(RoundedRectangle(cornerRadius: 28).stroke(Theme.border, lineWidth: 1))
                 .padding(.top, 14)
 
+                // link by QR code: show mine, or scan someone else's
+                HStack(spacing: 8) {
+                    qrButton("qrcode", "My code") { mesh.showMyCode() }
+                    qrButton("qrcode.viewfinder", "Scan code") { showScanner = true }
+                }
+                .padding(.top, 10)
+
                 // status chip + latest event
                 HStack(spacing: 8) {
                     Circle().fill(dotColor).frame(width: 8, height: 8)
@@ -264,6 +273,28 @@ struct HomeView: View {
             .padding(20)
         }
         .background(Theme.bg.ignoresSafeArea())
+        // the scanned text is handled after the sheet has closed, so an alert can be shown
+        .sheet(isPresented: $showScanner, onDismiss: {
+            if let code = scanned { scanned = nil; mesh.handleScanned(code) }
+        }) {
+            ScannerSheet { code in scanned = code; showScanner = false }
+        }
+        .sheet(isPresented: $mesh.showingCode, onDismiss: { mesh.codeClosed() }) {
+            MyCodeSheet().environmentObject(mesh)
+        }
+    }
+
+    private func qrButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon).font(.system(size: 16)).foregroundColor(Theme.accent)
+                Text(title).font(.system(size: 13, weight: .semibold)).foregroundColor(Theme.text)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(RoundedRectangle(cornerRadius: 14).fill(Color.white))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 
     private func segment(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {

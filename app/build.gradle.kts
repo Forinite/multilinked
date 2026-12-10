@@ -36,4 +36,5 @@ android {
 dependencies {
     implementation("com.google.android.gms:play-services-nearby:19.3.0")
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")   // QR show + scan, works offline
 }

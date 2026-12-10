@@ -40,6 +40,9 @@ final class BLETransport: NSObject {
 
     private var myId = ""
     private var wantSearch = false
+    private var wantScan = true
+    private var wantAdvertise = true
+    private var targetId: String?                        // device id from a scanned QR code
     private var advertising = false
     private var scanning = false
     private var serviceAdded = false
@@ -88,8 +91,12 @@ final class BLETransport: NSObject {
         startTick()
     }
 
-    func startSearch() {
+    /// A normal search scans and advertises. `target` limits scanning to the phone whose QR code was scanned.
+    func startSearch(scan: Bool = true, advertise: Bool = true, target: String? = nil) {
         wantSearch = true
+        wantScan = scan
+        wantAdvertise = advertise
+        targetId = target
         cooldown.removeAll()
         applySearch()
     }
@@ -114,12 +121,12 @@ final class BLETransport: NSObject {
     private func applySearch() {
         // scanning (finds other iPhones)
         if let c = centralMgr, c.state == .poweredOn {
-            if wantSearch && !scanning {
+            if wantSearch && wantScan && !scanning {
                 c.scanForPeripherals(withServices: [BLEConstants.service],
                                      options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
                 scanning = true
                 log("scanning for other iPhones")
-            } else if !wantSearch && scanning {
+            } else if !(wantSearch && wantScan) && scanning {
                 c.stopScan()
                 scanning = false
                 log("scan stopped")
@@ -127,14 +134,14 @@ final class BLETransport: NSObject {
         }
         // advertising (found by Androids and other iPhones)
         if let p = peripheralMgr, p.state == .poweredOn {
-            if wantSearch && serviceAdded && !advertising {
+            if wantSearch && wantAdvertise && serviceAdded && !advertising {
                 p.startAdvertising([
                     CBAdvertisementDataServiceUUIDsKey: [BLEConstants.service],
                     CBAdvertisementDataLocalNameKey: BLEConstants.namePrefix + myId
                 ])
                 advertising = true
                 log("advertising as \(BLEConstants.namePrefix)\(myId)")
-            } else if !wantSearch && advertising {
+            } else if !(wantSearch && wantAdvertise) && advertising {
                 p.stopAdvertising()
                 advertising = false
                 log("advertising stopped")
@@ -323,7 +330,12 @@ extension BLETransport: CBCentralManagerDelegate, CBPeripheralDelegate {
         guard let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String,
               name.hasPrefix(BLEConstants.namePrefix) else { return }
         let theirId = String(name.dropFirst(BLEConstants.namePrefix.count))
-        guard theirId != myId, myId < theirId else { return }            // the smaller id starts the connection
+        guard theirId != myId else { return }
+        if let t = targetId {
+            guard theirId == t else { return }                             // scanned a code: only that phone, whatever the ids
+        } else {
+            guard myId < theirId else { return }                           // the smaller id starts the connection
+        }
         let ep = "b:" + peripheral.identifier.uuidString
         if links[ep] != nil { return }
         if let t = cooldown[peripheral.identifier.uuidString], t > Date() { return }
