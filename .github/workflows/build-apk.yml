@@ -24,6 +24,17 @@ jobs:
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
 
+      # An update only installs over the old app if it is signed with the same key.
+      # Fail here, not on the phone, if that ever changes.
+      - name: Check signing key and version
+        run: |
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          cert=$("$tools/apksigner" verify --print-certs "$apk" | grep -m1 'SHA-256' | awk '{print $NF}')
+          version=$("$tools/aapt" dump badging "$apk" | grep -m1 '^package:')
+          echo "::notice title=APK::$version signed with $cert"
+          test "$cert" = "a71ebcfc670e0330721ce462c5f0e30ded302c16b3ed8a4712842aa5849f28b6"
+
       - uses: actions/upload-artifact@v4
         with:
           name: multilinked-apk

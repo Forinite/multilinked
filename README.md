@@ -9,6 +9,11 @@ One phone is the SPEAKER, the rest LISTEN, in near real time, relayed phone to p
 3. app/debug.keystore must stay in the repo: it keeps every build signed with the
    same key so a new APK installs over the old app (no uninstall needed).
 
+## Updating the app
+Install the new APK over the old one. Every build gets a higher version number and is signed with the same
+key, so phones (and Xender) offer it as an update. A build older than 21 Nov 2026 was signed with another
+key and has to be uninstalled once.
+
 ## Using it
 - "Start session" fixes the name, role and "only link with" list, and starts a search.
 - "Search for devices" advertises and looks for new links. It stops at the first new link
@@ -16,6 +21,13 @@ One phone is the SPEAKER, the rest LISTEN, in near real time, relayed phone to p
   Both phones that should link must be searching at the same time.
   A middle phone that needs two links has to search twice.
 - "Show logs" opens a timestamped log (Share sends it as text, Clear empties it).
+
+## Nearby screen (Android)
+While the app is open, other phones can see it, whether or not it is searching. The Nearby tab lists them;
+"Connect" sends a request that the other person accepts or declines. Accepting starts a session if none is
+running. Turn "Visible to nearby phones" off in Settings to hide (searching still makes you findable).
+iPhones are listed only while they are searching, and the iPhone app has no Nearby tab yet.
+Update every Android phone together: older builds cannot read the new advertisement.
 
 ## Link by QR code
 Tap "My code" on one phone and "Scan code" on the other. The two link directly, with no need to press Search.

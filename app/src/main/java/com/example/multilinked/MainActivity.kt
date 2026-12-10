@@ -2,6 +2,7 @@ package com.example.multilinked
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Dialog
 import android.bluetooth.BluetoothManager
 import android.content.ClipData
@@ -90,8 +91,11 @@ import kotlin.random.Random
  * QR LINKING: one phone shows a code ("ML1|a|id|name"), the other scans it and links only to
  * that phone, over the same Nearby / BLE links as a normal search.
  *
- * SCREENS: Home (speak/listen slider, start + search bar, QR buttons, Sources and Recipients lists) and
- * Settings (name, blocked names, optional "only link with" list, logs).
+ * NEARBY: while the app is open it stays visible to other phones. The Nearby screen lists them and sends a
+ * connect request, which the other person accepts or declines. A search still links automatically.
+ *
+ * SCREENS: Home (speak/listen slider, start + search bar, QR buttons, Sources and Recipients lists),
+ * Nearby (devices around, searching or not) and Settings (name, visibility, name lists, logs).
  */
 class MainActivity : Activity() {
 
@@ -126,7 +130,18 @@ class MainActivity : Activity() {
     private var qrTarget: String? = null                      // device id from the code I scanned
     private var qrTargetIos = false
     private var qrDialog: Dialog? = null
-    private var afterStart: (() -> Unit)? = null              // QR action waiting for the session to start
+    private var afterStart: (() -> Unit)? = null              // QR / connect action waiting for the session to start
+
+    // Nearby screen and visibility
+    private var visibleToOthers = true                        // Settings switch "Visible to nearby phones"
+    private var foreground = false
+    private var advertised: String? = null                    // the name being advertised now (null = not advertising)
+    private var discovering = false
+    private val seen = LinkedHashMap<String, Adv>()           // endpointId -> advertisement
+    private val seenIphones = LinkedHashMap<String, Long>()   // iPhone device id -> last time heard
+    private val manualRequests = HashSet<String>()            // links asked for by a person, who may take a while to answer
+    private val requestDialogs = HashMap<String, AlertDialog>()
+    private val manualWaitMs = 30_000L
 
     // packet types
     private val tAudio = 1
@@ -197,7 +212,7 @@ class MainActivity : Activity() {
         if (track != null) { stopTrack(); addLine("[speaker stopped]") }
     }
     private val searchTimeout = Runnable {
-        if (qrTarget != null) toast("Could not connect. Keep the code open on the other phone and scan again.")
+        if (qrTarget != null) toast("Could not connect. Keep Multilinked open on the other phone and try again.")
         stopSearch("timed out")
     }
     private val tick = object : Runnable {
@@ -280,6 +295,13 @@ class MainActivity : Activity() {
     private lateinit var blockedInput: EditText
     private lateinit var allowedInput: EditText
     private lateinit var navHome: NavItem
+    private lateinit var navNearby: NavItem
+    private lateinit var devicesPage: ScrollView
+    private lateinit var devicesBox: LinearLayout
+    private lateinit var devicesCount: TextView
+    private lateinit var nameChip: TextView
+    private var devicesShown = false
+    private var devicesDrawn = ""                             // what the list shows now, to avoid needless redraws
     private lateinit var navSettings: NavItem
     private lateinit var statusDot: View
     private lateinit var sourcesCount: TextView
@@ -479,6 +501,7 @@ class MainActivity : Activity() {
         ble = BleLink(this, handler, bleHost)
         loadSettings()
         bleEnabled = prefs.getBoolean("ble", true)
+        visibleToOthers = prefs.getBoolean("visible", true)
         buildUi()
         loadPreviousLog()
         log("App opened. ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), Google Play services ${playServicesVersion()}, device id $myId. Build: design v2 (group links + tree routing + iPhone BLE link ${if (bleEnabled) "ON" else "OFF"})")
@@ -493,7 +516,17 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(20), dp(20), dp(28))
         }
-        homeCol.addView(pageHeader("multilinked", "Offline live voice relay", true))
+        val header = pageHeader("multilinked", "Offline live voice relay", true) as LinearLayout
+        nameChip = tv(savedName, 12f, cAccent, true).apply {
+            background = ripple(rounded(cAccentSoft, 12), 12)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            maxWidth = dp(110)
+            setSingleLine()
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setOnClickListener { showPage(PAGE_SETTINGS) }
+        }
+        header.addView(nameChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        homeCol.addView(header)
 
         // speak / listen segmented control: the active segment is a raised white pill on a soft track
         speakHalf = tv("Speak", 15f, cMuted, true).apply {
@@ -597,6 +630,19 @@ class MainActivity : Activity() {
 
         homePage = ScrollView(this).apply { addView(homeCol); isVerticalScrollBarEnabled = false }
 
+        // ===== nearby devices page =====
+        val dCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(28))
+        }
+        dCol.addView(pageHeader("Nearby", "Phones with Multilinked open", false))
+        val (devCard, devBox, devCount) = makeCard("Devices", "Ask one to connect")
+        devicesBox = devBox; devicesCount = devCount
+        dCol.addView(devCard, lp(MATCH_PARENT, WRAP_CONTENT, top = 20))
+        dCol.addView(tv("iPhones appear here only while they are searching.", 12f, cMuted).apply { gravity = Gravity.CENTER },
+            lp(MATCH_PARENT, WRAP_CONTENT, top = 12))
+        devicesPage = ScrollView(this).apply { addView(dCol); visibility = View.GONE; isVerticalScrollBarEnabled = false }
+
         // ===== settings page =====
         val sCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -630,8 +676,25 @@ class MainActivity : Activity() {
         }
         sCol.addView(bleBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 14))
 
+        val visibleBtn = styledButton("", cAccentSoft, cAccent)
+        fun paintVisible() { visibleBtn.text = if (visibleToOthers) "Visible to nearby phones: ON" else "Visible to nearby phones: OFF" }
+        paintVisible()
+        visibleBtn.setOnClickListener {
+            visibleToOthers = !visibleToOthers
+            prefs.edit().putBoolean("visible", visibleToOthers).apply()
+            paintVisible()
+            syncRadios()
+        }
+        sCol.addView(visibleBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 10))
+
         val saveBtn = styledButton("Save settings", cAccent, Color.WHITE)
-        saveBtn.setOnClickListener { saveSettings(); Toast.makeText(this, "Saved. Applies the next time you start a session.", Toast.LENGTH_LONG).show() }
+        saveBtn.setOnClickListener {
+            saveSettings()
+            loadRules()
+            nameChip.text = savedName
+            syncRadios()
+            Toast.makeText(this, "Saved. Name lists apply the next time you start a session.", Toast.LENGTH_LONG).show()
+        }
         sCol.addView(saveBtn, lp(MATCH_PARENT, WRAP_CONTENT, top = 20))
 
         val logsBtn = styledButton("Show logs", cAccentSoft, cAccent)
@@ -656,14 +719,16 @@ class MainActivity : Activity() {
 
         settingsPage = ScrollView(this).apply { addView(sCol); visibility = View.GONE; isVerticalScrollBarEnabled = false }
 
-        // ===== bottom navigation: home and settings =====
-        navHome = navItem(ICON_HOME, "Home") { showPage(false) }
-        navSettings = navItem(ICON_SETTINGS, "Settings") { showPage(true) }
+        // ===== bottom navigation: home, nearby and settings =====
+        navHome = navItem(ICON_HOME, "Home") { showPage(PAGE_HOME) }
+        navNearby = navItem(ICON_SEARCH, "Nearby") { showPage(PAGE_NEARBY) }
+        navSettings = navItem(ICON_SETTINGS, "Settings") { showPage(PAGE_SETTINGS) }
         val navRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(cWhite)
         }
         navRow.addView(navHome.cell, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        navRow.addView(navNearby.cell, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         navRow.addView(navSettings.cell, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         val divider = View(this).apply { setBackgroundColor(cBorder) }
         val nav = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -672,6 +737,7 @@ class MainActivity : Activity() {
 
         val content = FrameLayout(this)
         content.addView(homePage, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        content.addView(devicesPage, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         content.addView(settingsPage, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         appView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -720,15 +786,22 @@ class MainActivity : Activity() {
         root.addView(appView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(logPanel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(root)
-        showPage(false)
+        showPage(PAGE_HOME)
     }
 
-    private fun showPage(settings: Boolean) {
-        settingsShown = settings
-        homePage.visibility = if (settings) View.GONE else View.VISIBLE
-        settingsPage.visibility = if (settings) View.VISIBLE else View.GONE
-        paintNav(navHome, !settings)
-        paintNav(navSettings, settings)
+    private fun showPage(page: Int) {
+        settingsShown = page == PAGE_SETTINGS
+        devicesShown = page == PAGE_NEARBY
+        homePage.visibility = if (page == PAGE_HOME) View.VISIBLE else View.GONE
+        devicesPage.visibility = if (devicesShown) View.VISIBLE else View.GONE
+        settingsPage.visibility = if (settingsShown) View.VISIBLE else View.GONE
+        paintNav(navHome, page == PAGE_HOME)
+        paintNav(navNearby, devicesShown)
+        paintNav(navSettings, settingsShown)
+        handler.removeCallbacks(devicesTick)
+        if (devicesShown) loadRules()
+        syncRadios()
+        if (devicesShown) { devicesDrawn = ""; devicesTick.run() }
     }
 
     private fun setRole(speaker: Boolean) {
@@ -744,7 +817,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when {
             logVisible -> showLogs(false)
-            settingsShown -> showPage(false)
+            settingsShown || devicesShown -> showPage(PAGE_HOME)
             else -> super.onBackPressed()
         }
     }
@@ -754,8 +827,26 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
+    override fun onStart() {
+        super.onStart()
+        foreground = true
+        loadRules()
+        syncRadios()
+        if (devicesShown) { handler.removeCallbacks(devicesTick); devicesTick.run() }
+    }
+
+    override fun onStop() {
+        foreground = false
+        handler.removeCallbacks(devicesTick)
+        syncRadios()
+        super.onStop()
+    }
+
     override fun onDestroy() {
         if (running) stopSession()
+        foreground = false
+        syncRadios()
+        client.stopAllEndpoints()
         super.onDestroy()
     }
 
@@ -777,6 +868,12 @@ class MainActivity : Activity() {
             .putString("blocked", blockedInput.text.toString())
             .putString("allowed", allowedInput.text.toString())
             .apply()
+    }
+
+    private fun loadRules() {
+        if (!::allowedInput.isInitialized) return
+        blocked = parseNames(blockedInput.text.toString())
+        allowed = parseNames(allowedInput.text.toString())
     }
 
     private fun parseNames(text: String): Set<String> =
@@ -1125,6 +1222,11 @@ class MainActivity : Activity() {
         return l.toTypedArray()
     }
 
+    // what is needed to be visible and to look around (the microphone is not)
+    private fun hasRadioPerms(): Boolean = neededPermissions()
+        .filter { it != Manifest.permission.RECORD_AUDIO }
+        .all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
     private fun requestPermsThenStart() {
         val missing = neededPermissions().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isEmpty()) startSession() else {
@@ -1135,6 +1237,12 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
+        if (code == REQ_NEARBY) {          // asked from the Nearby screen: no session is started
+            devicesDrawn = ""
+            syncRadios()
+            refreshDevices()
+            return
+        }
         if (results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) startSession()
         else {
             afterStart = null
@@ -1163,6 +1271,8 @@ class MainActivity : Activity() {
         val qrAction = afterStart
         afterStart = null
         if (qrAction != null) qrAction() else startSearch()
+        syncRadios()
+        refreshDevices()
     }
 
     private fun stopSession() {
@@ -1182,6 +1292,9 @@ class MainActivity : Activity() {
         pendingSince.clear()
         groupAtConnect.clear()
         loopLinks.clear()
+        manualRequests.clear()
+        requestDialogs.values.toList().forEach { it.dismiss() }
+        requestDialogs.clear()
         inFlight.clear()
         txStats.clear()
         streams.clear()
@@ -1191,10 +1304,59 @@ class MainActivity : Activity() {
         log("SESSION stopped")
         refreshButtons()
         statusView.text = "Not running"
+        syncRadios()
+        refreshDevices()
     }
 
-    // The name other phones read before connecting: "deviceId|groupId|name"
-    private fun advName(): String = "$myId|$groupId|$myName"
+    // The name other phones read before connecting: "deviceId|groupId|mode|name"
+    // mode: s = searching (link automatically), i = only visible, r = a person is asking to connect
+    private fun advName(mode: String): String = "$myId|$groupId|$mode|${if (running) myName else savedName}"
+
+    // Brings advertising, discovery and the iPhone scan in line with what is wanted right now
+    private fun syncRadios() {
+        if (!::client.isInitialized) return
+        val presence = foreground && hasRadioPerms()
+        val target = qrTarget
+
+        // after scanning a code we only look; otherwise be findable while searching, or just visible while open
+        val wantAdv = if (target == null && (searching || (presence && visibleToOthers))) advName(if (searching) "s" else "i") else null
+        if (wantAdv != advertised) {
+            if (advertised != null) client.stopAdvertising()
+            advertised = wantAdv
+            if (wantAdv != null) {
+                val adv = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+                client.startAdvertising(wantAdv, serviceId, connectionCallback, adv)
+                    .addOnSuccessListener { log("advertising started ($wantAdv)") }
+                    .addOnFailureListener {
+                        if (advertised == wantAdv) advertised = null
+                        log("advertising FAILED: ${describe(it)}")
+                        if (searching) statusView.text = "Advertising failed: ${describe(it)}"
+                    }
+            }
+        }
+
+        val listing = presence && devicesShown
+        val wantDisc = listing || (searching && !qrHosting && !(target != null && qrTargetIos))
+        if (wantDisc != discovering) {
+            discovering = wantDisc
+            if (wantDisc) {
+                val disc = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
+                client.startDiscovery(serviceId, discoveryCallback, disc)
+                    .addOnSuccessListener { log("discovery started") }
+                    .addOnFailureListener {
+                        discovering = false
+                        log("discovery FAILED: ${describe(it)}")
+                        if (searching) statusView.text = "Discovery failed: ${describe(it)}"
+                    }
+            } else {
+                client.stopDiscovery()
+                seen.clear()
+            }
+        }
+
+        if (bleEnabled && (listing || (searching && (target == null || qrTargetIos)))) ble.startSearch()
+        else { ble.stopSearch(); seenIphones.clear() }
+    }
 
     // Advertise + discover together. Stops at the first new link or after searchSeconds.
     private fun startSearch() {
@@ -1207,21 +1369,10 @@ class MainActivity : Activity() {
         val mode = when { qrHosting -> ", showing my QR code"; target != null -> ", looking for scanned device $target"; else -> "" }
         log("SEARCH start as group $groupId$mode (auto-stops at first new link or after $seconds s)")
 
-        if (target == null) {
-            val adv = AdvertisingOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
-            client.startAdvertising(advName(), serviceId, connectionCallback, adv)
-                .addOnSuccessListener { log("advertising started") }
-                .addOnFailureListener { log("advertising FAILED: ${describe(it)}"); statusView.text = "Advertising failed: ${describe(it)}" }
-        }
-
-        if (!qrHosting && (target == null || !qrTargetIos)) {
-            val disc = DiscoveryOptions.Builder().setStrategy(Strategy.P2P_CLUSTER).build()
-            client.startDiscovery(serviceId, discoveryCallback, disc)
-                .addOnSuccessListener { log("discovery started") }
-                .addOnFailureListener { log("discovery FAILED: ${describe(it)}"); statusView.text = "Discovery failed: ${describe(it)}" }
-        }
-
-        if (bleEnabled && (target == null || qrTargetIos)) ble.startSearch()
+        // restart discovery so phones already listed are reported again and can be linked
+        if (discovering) { client.stopDiscovery(); discovering = false; seen.clear() }
+        ble.clearCooldown()
+        syncRadios()
 
         handler.postDelayed(searchTimeout, seconds * 1000L)
         updateStatus()
@@ -1231,11 +1382,9 @@ class MainActivity : Activity() {
         if (!searching) return
         searching = false
         handler.removeCallbacks(searchTimeout)
-        client.stopAdvertising()
-        client.stopDiscovery()
-        ble.stopSearch()
         qrHosting = false
         qrTarget = null
+        syncRadios()
         qrDialog?.dismiss()
         qrDialog = null
         log("SEARCH stop: $reason")
@@ -1259,24 +1408,32 @@ class MainActivity : Activity() {
 
     private fun clearStalePending() {
         val now = SystemClock.elapsedRealtime()
-        val stale = pendingSince.filter { now - it.value > 15000 }.keys.toList()
+        val stale = pendingSince.filter { now - it.value > if (it.key in manualRequests) manualWaitMs else 15000L }.keys.toList()
         for (id in stale) {
             pendingSince.remove(id)
             val lab = label(id)
             pending.remove(id)
             groupAtConnect.remove(id)
-            log("connection attempt with $lab never finished after 15 s: cleared")
+            log("connection attempt with $lab never finished: cleared")
+            requestDialogs.remove(id)?.dismiss()
             if (ble.isBle(id)) ble.disconnect(id)
+            else if (manualRequests.remove(id)) { client.disconnectFromEndpoint(id); toast("$lab did not answer.") }
         }
     }
 
     // ---------- groups (keeps the network a tree) ----------
 
-    private class Adv(val id: String, val group: String, val name: String)
+    private class Adv(val id: String, val group: String, val name: String, val mode: String = "s")
 
     private fun parse(s: String): Adv? {
         val p = s.split("|", limit = 3)
         return if (p.size < 3) null else Adv(p[0], p[1], p[2])
+    }
+
+    // Nearby advertisement (see advName); parse() above reads the iPhone's "id|group|name"
+    private fun parseAdv(s: String): Adv? {
+        val p = s.split("|", limit = 4)
+        return if (p.size < 4) null else Adv(p[0], p[1], p[3], p[2])
     }
 
     private fun sendGroupControl(ep: String, type: Int, text: String) {
@@ -1296,6 +1453,7 @@ class MainActivity : Activity() {
         log("GROUP $groupId -> $g ($why)")
         groupId = g
         for (ep in neighbors.keys) if (ep != except) sendGroupControl(ep, tGroup, g)
+        syncRadios()                        // the advertised name carries the group id
         updateStatus()
     }
 
@@ -1433,9 +1591,12 @@ class MainActivity : Activity() {
 
     private val discoveryCallback = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
-            val adv = parse(info.endpointName)
+            val adv = parseAdv(info.endpointName)
             if (adv == null) { log("found $endpointId with unreadable name \"${info.endpointName}\": ignored"); return }
             idOf[endpointId] = adv.id
+            seen[endpointId] = adv
+            refreshDevices()
+            if (!searching || qrHosting) return          // only listing: nothing links by itself
             val who = "\"${adv.name}\"/${adv.id} (group ${adv.group})"
             val why = whyNotAllowed(adv.name)
             val target = qrTarget
@@ -1444,7 +1605,7 @@ class MainActivity : Activity() {
             when {
                 why != null ->
                     log("found $who: IGNORED, $why")
-                neighbors.containsKey(endpointId) ->
+                neighbors.containsKey(endpointId) || isLinked(adv.id) ->
                     log("found $who: already linked")
                 pending.containsKey(endpointId) ->
                     log("found $who: connection already in progress")
@@ -1452,11 +1613,13 @@ class MainActivity : Activity() {
                     log("found $who: SKIPPED, already in my group, linking would make a loop")
                 neighbors.size >= maxLinks ->
                     log("found $who: SKIPPED, I already have $maxLinks links")
+                target == null && adv.mode != "s" ->
+                    log("found $who: visible but not searching")
                 target != null || myId < adv.id -> {
                     log("found $who: I start the connection")
                     pending[endpointId] = adv.name
                     pendingSince[endpointId] = SystemClock.elapsedRealtime()
-                    client.requestConnection(advName(), endpointId, connectionCallback)
+                    client.requestConnection(advName("s"), endpointId, connectionCallback)
                         .addOnFailureListener {
                             pending.remove(endpointId); pendingSince.remove(endpointId)
                             log("request to $who FAILED: ${describe(it)}")
@@ -1468,6 +1631,8 @@ class MainActivity : Activity() {
 
         override fun onEndpointLost(endpointId: String) {
             log("endpoint lost: ${label(endpointId)}")
+            seen.remove(endpointId)
+            refreshDevices()
         }
     }
 
@@ -1491,11 +1656,12 @@ class MainActivity : Activity() {
             }
         }
         stopSearch("linked with ${label(endpointId)}")
+        refreshDevices()
     }
 
     private val connectionCallback = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(endpointId: String, info: ConnectionInfo) {
-            val adv = parse(info.endpointName)
+            val adv = parseAdv(info.endpointName)
             if (adv == null) { rejectRequest(endpointId, "\"${info.endpointName}\"", "unreadable name"); return }
             idOf[endpointId] = adv.id
             val who = "\"${adv.name}\"/${adv.id} (group ${adv.group})"
@@ -1503,17 +1669,24 @@ class MainActivity : Activity() {
             if (why != null) { rejectRequest(endpointId, who, why); return }
             if (adv.group == groupId) { rejectRequest(endpointId, who, "same group as mine, would make a loop"); return }
             if (neighbors.size >= maxLinks) { rejectRequest(endpointId, who, "I already have $maxLinks links"); return }
-            log("connection with $who initiated: accepting (my group $groupId)")
-            pending[endpointId] = adv.name
-            pendingSince[endpointId] = SystemClock.elapsedRealtime()
-            groupAtConnect[endpointId] = groupId          // remembered before any hello can arrive
-            client.acceptConnection(endpointId, payloadCallback)
+            if (isLinked(adv.id)) { rejectRequest(endpointId, who, "already linked with that device"); return }
+            when {
+                info.isIncomingConnection && adv.mode == "r" -> askToAccept(endpointId, adv)
+                info.isIncomingConnection && !searching -> rejectRequest(endpointId, who, "I am not searching")
+                else -> {
+                    log("connection with $who initiated: accepting (my group $groupId)")
+                    accept(endpointId, adv)
+                }
+            }
         }
 
         override fun onConnectionResult(endpointId: String, result: ConnectionResolution) {
             val name = pending.remove(endpointId)
             pendingSince.remove(endpointId)
             val code = result.status.statusCode
+            val manual = manualRequests.remove(endpointId)
+            requestDialogs.remove(endpointId)?.dismiss()
+            if (manual && code == ConnectionsStatusCodes.STATUS_CONNECTION_REJECTED) toast("${name ?: "The other phone"} declined.")
             if (result.status.isSuccess && name != null) {
                 linkUp(endpointId, name)
             } else {
@@ -1521,6 +1694,7 @@ class MainActivity : Activity() {
                 log("connection with ${name ?: label(endpointId)} FAILED: code $code (${ConnectionsStatusCodes.getStatusCodeString(code)})")
             }
             updateStatus()
+            refreshDevices()
         }
 
         override fun onDisconnected(endpointId: String) {
@@ -1545,7 +1719,172 @@ class MainActivity : Activity() {
                 log("closed link to $lab (it was not fully linked)")
             }
             updateStatus()
+            refreshDevices()
         }
+    }
+
+    // ---------- Nearby screen: who is around, and asking to connect ----------
+
+    private fun isLinked(id: String): Boolean = neighbors.keys.any { idOf[it] == id }
+
+    private fun accept(ep: String, adv: Adv) {
+        pending[ep] = adv.name
+        pendingSince[ep] = SystemClock.elapsedRealtime()
+        groupAtConnect[ep] = groupId          // remembered before any hello can arrive
+        client.acceptConnection(ep, payloadCallback)
+    }
+
+    // someone pressed Connect next to this phone on their Nearby screen
+    private fun askToAccept(ep: String, adv: Adv) {
+        log("connection request from \"${adv.name}\"/${adv.id}: asking")
+        manualRequests.add(ep)
+        pending[ep] = adv.name
+        pendingSince[ep] = SystemClock.elapsedRealtime()
+        val role = if (isSpeaker) "speaker" else "listener"
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("${adv.name} wants to connect")
+            .setMessage(if (running) "Link this phone with ${adv.name}?" else "This starts a session as $role and links with ${adv.name}.")
+            .setCancelable(false)
+            .setPositiveButton("Accept") { _, _ ->
+                requestDialogs.remove(ep)
+                if (pending.containsKey(ep)) inSession {
+                    when {
+                        adv.group == groupId -> rejectRequest(ep, adv.name, "same group as mine, would make a loop")
+                        neighbors.size >= maxLinks -> rejectRequest(ep, adv.name, "I already have $maxLinks links")
+                        else -> accept(ep, adv)
+                    }
+                }
+            }
+            .setNegativeButton("Decline") { _, _ ->
+                requestDialogs.remove(ep)
+                manualRequests.remove(ep)
+                rejectRequest(ep, adv.name, "declined")
+            }
+            .create()
+        requestDialogs[ep] = dialog
+        dialog.show()
+        // answer before the asking phone gives up
+        handler.postDelayed({
+            if (requestDialogs[ep] === dialog) {
+                requestDialogs.remove(ep)
+                dialog.dismiss()
+                manualRequests.remove(ep)
+                rejectRequest(ep, adv.name, "not answered")
+            }
+        }, manualWaitMs - 5000)
+    }
+
+    private fun requestLink(ep: String, adv: Adv) = inSession {
+        if (!pending.containsKey(ep) && !isLinked(adv.id)) {
+            log("asking \"${adv.name}\"/${adv.id} to connect")
+            manualRequests.add(ep)
+            pending[ep] = adv.name
+            pendingSince[ep] = SystemClock.elapsedRealtime()
+            toast("Asked ${adv.name} to connect")
+            client.requestConnection(advName("r"), ep, connectionCallback)
+                .addOnFailureListener {
+                    pending.remove(ep); pendingSince.remove(ep); manualRequests.remove(ep)
+                    log("request to ${adv.name} FAILED: ${describe(it)}")
+                    toast("Could not reach ${adv.name}. Try again.")
+                    refreshDevices()
+                }
+            refreshDevices()
+        }
+    }
+
+    // an iPhone that is searching accepts straight away, the same way as after scanning its code
+    private fun linkIphone(id: String) = inSession {
+        if (neighbors.size >= maxLinks) toast("This phone already has $maxLinks links.")
+        else if (!isLinked(id)) {
+            stopSearch("connecting to an iPhone")
+            qrTarget = id
+            qrTargetIos = true
+            startSearch()
+            toast("Connecting to iPhone...")
+        }
+    }
+
+    private val devicesTick = object : Runnable {
+        override fun run() {
+            if (!devicesShown) return
+            refreshDevices()
+            handler.postDelayed(this, 2000)
+        }
+    }
+
+    private class Found(val name: String, val detail: String, val action: String, val onClick: (() -> Unit)?)
+
+    private fun foundDevices(): List<Found> {
+        val list = ArrayList<Found>()
+        // a phone that restarted advertising may be listed twice for a moment: keep the newest
+        val latest = LinkedHashMap<String, Pair<String, Adv>>()
+        for ((ep, adv) in seen) latest[adv.id] = Pair(ep, adv)
+        for ((id, pair) in latest) {
+            val (ep, adv) = pair
+            val detail = "$id  ·  ${if (adv.mode == "s") "Searching" else "Available"}"
+            val why = whyNotAllowed(adv.name)
+            list.add(when {
+                isLinked(id) -> Found(adv.name, detail, "Linked", null)
+                pending.containsKey(ep) -> Found(adv.name, detail, "Waiting...", null)
+                why != null -> Found(adv.name, detail, "Blocked", null)
+                running && adv.group == groupId -> Found(adv.name, detail, "In your chain", null)
+                else -> Found(adv.name, detail, "Connect") { requestLink(ep, adv) }
+            })
+        }
+        val now = SystemClock.elapsedRealtime()
+        seenIphones.entries.removeIf { now - it.value > 8000 }
+        for (id in seenIphones.keys) {
+            if (latest.containsKey(id) || isLinked(id)) continue
+            list.add(Found("iPhone", "$id  ·  Searching", "Connect") { linkIphone(id) })
+        }
+        return list
+    }
+
+    private fun refreshDevices() {
+        if (!::devicesBox.isInitialized || !devicesShown) return
+        val canLook = hasRadioPerms()
+        val list = if (canLook) foundDevices() else emptyList()
+        val state = "$canLook " + list.joinToString(";") { "${it.name}|${it.detail}|${it.action}" }
+        if (state == devicesDrawn) return
+        devicesDrawn = state
+        devicesBox.removeAllViews()
+        devicesCount.text = list.size.toString()
+        if (!canLook) {
+            devicesBox.addView(note("Multilinked needs permission to see nearby phones."))
+            val allow = styledButton("Allow access", cAccent, Color.WHITE)
+            allow.setOnClickListener { requestPermissions(neededPermissions(), REQ_NEARBY) }
+            devicesBox.addView(allow, lp(MATCH_PARENT, WRAP_CONTENT))
+            return
+        }
+        if (list.isEmpty()) devicesBox.addView(note("Looking around... Open Multilinked on the other phone, with Bluetooth, Wi-Fi and Location on."))
+        for (f in list) devicesBox.addView(foundRow(f))
+    }
+
+    private fun foundRow(f: Found): View {
+        val rowView = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(cBg, 14)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val avatar = tv(f.name.trim().take(1).uppercase(Locale.getDefault()).ifEmpty { "?" }, 15f, cAccent, true).apply {
+            gravity = Gravity.CENTER
+            background = circle(cAccentSoft)
+        }
+        rowView.addView(avatar, LinearLayout.LayoutParams(dp(34), dp(34)))
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(tv(f.name, 15f, cText, true))
+        texts.addView(tv(f.detail, 11f, cMuted))
+        rowView.addView(texts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(12) })
+        val click = f.onClick
+        val chip = tv(f.action, 12f, if (click != null) Color.WHITE else cMuted, true).apply {
+            background = if (click != null) ripple(rounded(cAccent, 12), 12) else rounded(cTrack, 12)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+        }
+        if (click != null) chip.setOnClickListener { click() }
+        rowView.addView(chip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        rowView.layoutParams = lp(MATCH_PARENT, WRAP_CONTENT, bottom = 8)
+        return rowView
     }
 
     // ---------- iPhone links over Bluetooth LE ----------
@@ -1554,6 +1893,12 @@ class MainActivity : Activity() {
 
     private val bleHost = object : BleLink.Host {
         override fun bleLog(msg: String) = log("BLE: $msg")
+
+        // iPhones advertise "ML" + their device id; the Nearby screen picks this up on its next refresh
+        override fun bleSeen(name: String?) {
+            if (name != null && name.startsWith("ML") && name.length > 2)
+                seenIphones[name.drop(2)] = SystemClock.elapsedRealtime()
+        }
 
         override fun bleMayConnect(): Boolean =
             running && searching && neighbors.size + bleStates.size < maxLinks
@@ -1986,6 +2331,11 @@ class MainActivity : Activity() {
 }
 
 // ---------- icons drawn in code (no image files needed) ----------
+
+private const val PAGE_HOME = 0
+private const val PAGE_NEARBY = 1
+private const val PAGE_SETTINGS = 2
+private const val REQ_NEARBY = 2          // permission request from the Nearby screen (1 = starting a session)
 
 private const val ICON_PLAY = 0
 private const val ICON_STOP = 1

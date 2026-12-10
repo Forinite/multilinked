@@ -76,6 +76,7 @@ struct PageHeader: View {
     let title: String
     let subtitle: String
     var withLogo = false
+    var chip = ""                       // this phone's name, shown on the home screen
     var body: some View {
         HStack(spacing: 12) {
             if withLogo { LogoView() }
@@ -84,6 +85,13 @@ struct PageHeader: View {
                 Text(subtitle).font(.system(size: 13)).foregroundColor(Theme.muted)
             }
             Spacer()
+            if !chip.isEmpty {
+                Text(chip)
+                    .font(.system(size: 12, weight: .medium)).foregroundColor(Theme.accent).lineLimit(1)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Capsule().fill(Theme.accent.opacity(0.1)))
+                    .accessibilityLabel("Your name is \(chip)")
+            }
         }
     }
 }
@@ -197,7 +205,8 @@ struct HomeView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 0) {
-                PageHeader(title: "multilinked", subtitle: "Offline live voice relay", withLogo: true)
+                PageHeader(title: "multilinked", subtitle: "Offline live voice relay", withLogo: true,
+                           chip: mesh.nameField.trimmingCharacters(in: .whitespaces))
 
                 // speak / listen segmented control (locked while a session runs)
                 HStack(spacing: 2) {

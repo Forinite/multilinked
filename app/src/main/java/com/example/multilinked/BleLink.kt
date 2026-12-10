@@ -42,6 +42,7 @@ class BleLink(private val ctx: Context, private val handler: Handler, private va
     interface Host {
         fun bleLog(msg: String)
         fun bleMayConnect(): Boolean                      // searching, and there is room for another link
+        fun bleSeen(name: String?)                        // an iPhone is advertising nearby (for the Nearby screen)
         fun bleWants(name: String?): Boolean              // false = not the phone whose QR code was scanned
         fun bleUp(ep: String)                             // link is usable: send your info packet now
         fun blePacket(ep: String, bytes: ByteArray)
@@ -101,9 +102,11 @@ class BleLink(private val ctx: Context, private val handler: Handler, private va
         }
     }
 
+    /** A new search may retry phones that recently failed or closed. */
+    fun clearCooldown() = cooldownUntil.clear()
+
     fun startSearch() {
         if (scanning) return
-        cooldownUntil.clear()
         try {
             val adapter = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
             if (adapter == null || !adapter.isEnabled) { host.bleLog("Bluetooth is off: not looking for iPhones"); return }
@@ -135,6 +138,7 @@ class BleLink(private val ctx: Context, private val handler: Handler, private va
 
     private fun found(dev: BluetoothDevice, name: String?) {
         val ep = PREFIX + dev.address
+        host.bleSeen(name)
         if (links.containsKey(ep)) return
         if ((cooldownUntil[dev.address] ?: 0L) > SystemClock.elapsedRealtime()) return
         if (!host.bleMayConnect() || !host.bleWants(name)) return
