@@ -142,6 +142,8 @@ class MainActivity : Activity() {
     private val manualRequests = HashSet<String>()            // links asked for by a person, who may take a while to answer
     private val requestDialogs = HashMap<String, AlertDialog>()
     private val manualWaitMs = 30_000L
+    private val lastTry = HashMap<String, Long>()             // endpointId -> when a search last tried it
+    private val retryMs = 4_000L
 
     // packet types
     private val tAudio = 1
@@ -1283,7 +1285,8 @@ class MainActivity : Activity() {
         handler.removeCallbacks(watch)
         stopTrack()
         running = false                     // set first so closing links are not logged as problems
-        client.stopAllEndpoints()
+        client.stopAllEndpoints()             // also stops Nearby advertising and discovery
+        resetRadios()
         ble.stopAll()
         bleStates.clear()
         neighbors.clear()
@@ -1311,6 +1314,16 @@ class MainActivity : Activity() {
     // The name other phones read before connecting: "deviceId|groupId|mode|name"
     // mode: s = searching (link automatically), i = only visible, r = a person is asking to connect
     private fun advName(mode: String): String = "$myId|$groupId|$mode|${if (running) myName else savedName}"
+
+    // Forget what was running, so the next syncRadios() starts it afresh
+    private fun resetRadios() {
+        client.stopAdvertising()
+        client.stopDiscovery()
+        advertised = null
+        discovering = false
+        seen.clear()
+        lastTry.clear()
+    }
 
     // Brings advertising, discovery and the iPhone scan in line with what is wanted right now
     private fun syncRadios() {
@@ -1369,10 +1382,12 @@ class MainActivity : Activity() {
         val mode = when { qrHosting -> ", showing my QR code"; target != null -> ", looking for scanned device $target"; else -> "" }
         log("SEARCH start as group $groupId$mode (auto-stops at first new link or after $seconds s)")
 
-        // restart discovery so phones already listed are reported again and can be linked
-        if (discovering) { client.stopDiscovery(); discovering = false; seen.clear() }
+        // every search starts with fresh advertising and discovery
+        resetRadios()
         ble.clearCooldown()
         syncRadios()
+        handler.removeCallbacks(retry)
+        handler.postDelayed(retry, retryMs)
 
         handler.postDelayed(searchTimeout, seconds * 1000L)
         updateStatus()
@@ -1382,6 +1397,7 @@ class MainActivity : Activity() {
         if (!searching) return
         searching = false
         handler.removeCallbacks(searchTimeout)
+        handler.removeCallbacks(retry)
         qrHosting = false
         qrTarget = null
         syncRadios()
@@ -1589,6 +1605,53 @@ class MainActivity : Activity() {
 
     // ---------- discovery + connections ----------
 
+    // While searching: link with this phone if the rules allow it. If it is not searching yet it declines,
+    // and the retry below asks again, so it does not matter which phone pressed Search first.
+    private fun considerLink(endpointId: String, adv: Adv) {
+        if (!searching || qrHosting) return          // only listing: nothing links by itself
+        val who = "\"${adv.name}\"/${adv.id} (group ${adv.group})"
+        val why = whyNotAllowed(adv.name)
+        val target = qrTarget
+        if (target != null && adv.id != target) { log("found $who: not the scanned device"); return }
+        if (target != null && adv.group == groupId) toast("${adv.name} is already in your chain.")
+        when {
+            why != null ->
+                log("found $who: IGNORED, $why")
+            neighbors.containsKey(endpointId) || isLinked(adv.id) ->
+                log("found $who: already linked")
+            pending.containsKey(endpointId) ->
+                log("found $who: connection already in progress")
+            adv.group == groupId ->
+                log("found $who: SKIPPED, already in my group, linking would make a loop")
+            neighbors.size >= maxLinks ->
+                log("found $who: SKIPPED, I already have $maxLinks links")
+            target != null || myId < adv.id -> {
+                log("found $who: I start the connection")
+                pending[endpointId] = adv.name
+                pendingSince[endpointId] = SystemClock.elapsedRealtime()
+                lastTry[endpointId] = SystemClock.elapsedRealtime()
+                client.requestConnection(advName("s"), endpointId, connectionCallback)
+                    .addOnFailureListener {
+                        pending.remove(endpointId); pendingSince.remove(endpointId)
+                        log("request to $who FAILED: ${describe(it)}")
+                    }
+            }
+            else -> log("found $who: waiting for them to start the connection (they must be searching too)")
+        }
+    }
+
+    private val retry = object : Runnable {
+        override fun run() {
+            if (!searching) return
+            val now = SystemClock.elapsedRealtime()
+            for ((ep, adv) in seen.toMap()) {
+                if (pending.containsKey(ep) || neighbors.containsKey(ep)) continue
+                if (now - (lastTry[ep] ?: 0L) >= retryMs) considerLink(ep, adv)
+            }
+            handler.postDelayed(this, retryMs)
+        }
+    }
+
     private val discoveryCallback = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(endpointId: String, info: DiscoveredEndpointInfo) {
             val adv = parseAdv(info.endpointName)
@@ -1596,37 +1659,7 @@ class MainActivity : Activity() {
             idOf[endpointId] = adv.id
             seen[endpointId] = adv
             refreshDevices()
-            if (!searching || qrHosting) return          // only listing: nothing links by itself
-            val who = "\"${adv.name}\"/${adv.id} (group ${adv.group})"
-            val why = whyNotAllowed(adv.name)
-            val target = qrTarget
-            if (target != null && adv.id != target) { log("found $who: not the scanned device"); return }
-            if (target != null && adv.group == groupId) toast("${adv.name} is already in your chain.")
-            when {
-                why != null ->
-                    log("found $who: IGNORED, $why")
-                neighbors.containsKey(endpointId) || isLinked(adv.id) ->
-                    log("found $who: already linked")
-                pending.containsKey(endpointId) ->
-                    log("found $who: connection already in progress")
-                adv.group == groupId ->
-                    log("found $who: SKIPPED, already in my group, linking would make a loop")
-                neighbors.size >= maxLinks ->
-                    log("found $who: SKIPPED, I already have $maxLinks links")
-                target == null && adv.mode != "s" ->
-                    log("found $who: visible but not searching")
-                target != null || myId < adv.id -> {
-                    log("found $who: I start the connection")
-                    pending[endpointId] = adv.name
-                    pendingSince[endpointId] = SystemClock.elapsedRealtime()
-                    client.requestConnection(advName("s"), endpointId, connectionCallback)
-                        .addOnFailureListener {
-                            pending.remove(endpointId); pendingSince.remove(endpointId)
-                            log("request to $who FAILED: ${describe(it)}")
-                        }
-                }
-                else -> log("found $who: waiting for them to start the connection (they must be searching too)")
-            }
+            considerLink(endpointId, adv)
         }
 
         override fun onEndpointLost(endpointId: String) {
