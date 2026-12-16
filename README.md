@@ -36,11 +36,12 @@ The code holds only the phone's temporary id and name. The same rules as a searc
 "only link with", no loops, max 5 links). Works offline, between any mix of Android and iPhone.
 
 ## Screens
-- Home: a speak / listen slider (locked while a session runs), a bar with the start/stop circle on
-  the left and the search circle on the right (in speak mode the middle of the bar is a mic button:
-  tap to go live, tap again to mute), then two cards. Sources shows where this phone's audio comes
-  from; Recipients shows the phones that get audio through it. Both list direct neighbours only,
-  and roles appear once audio starts (before that, linked phones are greyed out under Recipients).
+- Home: a speak / listen switch (locked while a session runs), then one big round button. Before a
+  session it starts one; in speak mode it is the mic (tap to go live, tap again to mute; it turns red
+  with a LIVE tag); in listen mode it shows headphones and moving sound bars while audio arrives.
+  Under it: the status line, four tiles (Stop, Search, My code, Scan) and the "Your chain" card:
+  where this phone's audio comes from, you, and the phones that get audio through you. It lists
+  direct neighbours only, and roles appear once audio starts (before that, linked phones are greyed out).
 - Settings: your name (a random 3-letter name is picked on first launch), names to never connect to,
   an optional "only link with" list for testing, and Show logs. Changes apply the next time you start
   a session.
@@ -71,8 +72,10 @@ The code holds only the phone's temporary id and name. The same rules as a searc
 - Logo: three linked nodes, the first one wrapped in a broadcast ring (one speaker, voice relayed down the chain).
   Launcher icon is an adaptive vector icon (with a themed monochrome layer for Android 13+) in
   app/src/main/res/drawable (ic_launcher_*) and mipmap-anydpi-v26. The in-app logo is drawable/ic_logo.xml.
-- UI colours live in the "colours" block at the top of MainActivity.kt (accent #2563EB).
-- Home keeps the same structure: header, speak/listen control, start / mic / search bar, status, Sources, Recipients.
+- Dark theme, designed in Penpot first. Background #0B0F17, accent mint #3DDC97 (links and actions),
+  red #FF4D5E (live, stop, errors), amber #FFB547 (the phone your audio comes from).
+  The colours live in the "colours" block at the top of MainActivity.kt; icons are drawn in code (IconView).
+- The QR code and incoming connect requests open as panels that slide up from the bottom.
 
 ## iPhone support (new)
 
