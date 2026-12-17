@@ -4,6 +4,7 @@ import android.Manifest
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.ClipData
 import android.content.Context
@@ -116,8 +117,11 @@ class MainActivity : Activity() {
     private lateinit var client: ConnectionsClient
     private lateinit var ble: BleLink                          // Bluetooth LE link to iPhones (Nearby does not exist on iOS)
     private var bleEnabled = true                              // Settings switch "iPhone support"
-    private class BleState { var gotInfo = false; var sentAccept = false; var gotAccept = false; var name = "" }
-    private val bleStates = HashMap<String, BleState>()        // BLE links that are connected but not yet fully linked
+    private lateinit var wire: WireLink                        // Wi-Fi / hotspot and Bluetooth links to Android phones (next to Nearby)
+    private var wireEnabled = true                             // Settings switch "Wi-Fi & Bluetooth links"
+    @Volatile private var nearbyBusy = false                   // a Nearby connection is being set up (read by the Bluetooth scan)
+    private class Handshake { var gotInfo = false; var sentAccept = false; var gotAccept = false; var name = "" }
+    private val handshakes = HashMap<String, Handshake>()      // BLE / Wi-Fi / Bluetooth links that are connected but not yet fully linked
 
     private val neighbors = mutableMapOf<String, String>()    // endpointId -> device name
     private val idOf = HashMap<String, String>()              // endpointId -> device id (for logs)
@@ -154,6 +158,8 @@ class MainActivity : Activity() {
     private val manualWaitMs = 30_000L
     private val lastTry = HashMap<String, Long>()             // endpointId -> when a search last tried it
     private val retryMs = 4_000L
+    private val fallbackMs = 8_000L                           // a phone that is NOT the one that should start a link starts it itself after this long
+    private val seenAt = HashMap<String, Long>()              // endpointId -> when a search first saw it
 
     // packet types
     private val tAudio = 1
@@ -161,8 +167,8 @@ class MainActivity : Activity() {
     private val tGraft = 3
     private val tHello = 4                                    // "my group is X" (sent right after linking)
     private val tGroup = 5                                    // "the group is now X" (passed through the tree)
-    private val tInfo = 6                                     // BLE links only: "id|group|name" (replaces the Nearby advertisement)
-    private val tAccept = 7                                   // BLE links only: "I accept this link" (replaces Nearby's accept step)
+    private val tInfo = 6                                     // BLE / Wi-Fi / Bluetooth links: "id|group|name" (replaces the Nearby advertisement)
+    private val tAccept = 7                                   // BLE / Wi-Fi / Bluetooth links: "I accept this link" (replaces Nearby's accept step)
 
     // audio: 480 samples (60 ms) -> 480 mu-law bytes on the wire, 960 bytes of PCM16 locally
     private val sampleRate = 8000
@@ -491,6 +497,34 @@ class MainActivity : Activity() {
         parent.addView(r)
     }
 
+    // a settings row that does something when tapped
+    private fun actionRow(parent: LinearLayout, kind: Int, title: String, sub: String, onClick: () -> Unit) {
+        val r = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+            contentDescription = title
+            setOnClickListener { onClick() }
+        }
+        r.addView(iconBox(kind, cMint), LinearLayout.LayoutParams(dp(36), dp(36)))
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(tv(title, 14f, cText, true))
+        texts.addView(tv(sub, 12f, cMuted), lp(WRAP_CONTENT, WRAP_CONTENT, top = 2))
+        r.addView(texts, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(12); rightMargin = dp(12) })
+        r.addView(IconView(this, ICON_CHEVRON, cMuted), LinearLayout.LayoutParams(dp(20), dp(20)))
+        parent.addView(r)
+    }
+
+    // Unpaired phones can only be found over Bluetooth while the other phone is visible. Android asks the person to allow it.
+    private fun askBluetoothVisible() {
+        try {
+            startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300))
+        } catch (e: Exception) {
+            log("could not ask for Bluetooth visibility: ${e.message}")
+            Toast.makeText(this, "Could not open the Bluetooth visibility request.", Toast.LENGTH_LONG).show()
+        }
+    }
+
     // speak / listen halves of the role switch
     private class Segment(val cell: LinearLayout, val icon: IconView, val label: TextView, val kind: Int)
 
@@ -588,12 +622,14 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         client = Nearby.getConnectionsClient(this)
         ble = BleLink(this, handler, bleHost)
+        wire = WireLink(this, handler, wireHost)
         loadSettings()
         bleEnabled = prefs.getBoolean("ble", true)
+        wireEnabled = prefs.getBoolean("wire", true)
         visibleToOthers = prefs.getBoolean("visible", true)
         buildUi()
         loadPreviousLog()
-        log("App opened. ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), Google Play services ${playServicesVersion()}, device id $myId. Build: design v2 (group links + tree routing + iPhone BLE link ${if (bleEnabled) "ON" else "OFF"})")
+        log("App opened. ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), Google Play services ${playServicesVersion()}, device id $myId. Build: design v2 (group links + tree routing + iPhone BLE link ${if (bleEnabled) "ON" else "OFF"} + Wi-Fi/Bluetooth links ${if (wireEnabled) "ON" else "OFF"})")
         refreshButtons()
     }
 
@@ -792,6 +828,14 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean("ble", bleEnabled).apply()
             Toast.makeText(this, "Applies the next time you search. Android-to-Android links are not affected.", Toast.LENGTH_LONG).show()
         }
+        connCard.addView(divider(), lp(MATCH_PARENT, dp(1)))
+        switchRow(connCard, ICON_BLUETOOTH, "Wi-Fi & Bluetooth links", "Also link over the same Wi-Fi / hotspot, or Bluetooth", { wireEnabled }) {
+            wireEnabled = !wireEnabled
+            prefs.edit().putBoolean("wire", wireEnabled).apply()
+            Toast.makeText(this, "Applies the next time you start a session. Nearby links are not affected.", Toast.LENGTH_LONG).show()
+        }
+        connCard.addView(divider(), lp(MATCH_PARENT, dp(1)))
+        actionRow(connCard, ICON_BLUETOOTH, "Bluetooth visibility", "Let unpaired phones find this one for 5 minutes") { askBluetoothVisible() }
         connCard.addView(divider(), lp(MATCH_PARENT, dp(1)))
         switchRow(connCard, ICON_EYE, "Visible to nearby phones", "Shown on other phones' Nearby lists", { visibleToOthers }) {
             visibleToOthers = !visibleToOthers
@@ -1429,6 +1473,8 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun already(e: Exception, code: Int) = (e as? ApiException)?.statusCode == code
+
     private fun describe(e: Exception): String =
         if (e is ApiException) "code ${e.statusCode} (${ConnectionsStatusCodes.getStatusCodeString(e.statusCode)})"
         else (e.message ?: e.toString())
@@ -1562,6 +1608,7 @@ class MainActivity : Activity() {
         tickCount = 0
         log("SESSION start: name \"$myName\"/$myId, group $groupId, role ${if (isSpeaker) "SPEAKER" else "listener"}, only-link-with ${if (allowed.isEmpty()) "anyone" else allowed.joinToString(",")}, blocked ${if (blocked.isEmpty()) "nobody" else blocked.joinToString(",")}")
         logRadioState()
+        if (wireEnabled) wire.begin(myId, myName)       // listen for Wi-Fi / Bluetooth links; they are only dialled while searching
         refreshButtons()
         updateStatus()
         handler.postDelayed(tick, 2000)
@@ -1584,7 +1631,8 @@ class MainActivity : Activity() {
         client.stopAllEndpoints()             // also stops Nearby advertising and discovery
         resetRadios()
         ble.stopAll()
-        bleStates.clear()
+        wire.stopAll()
+        handshakes.clear()
         neighbors.clear()
         idOf.clear()
         pending.clear()
@@ -1618,6 +1666,7 @@ class MainActivity : Activity() {
         advertised = null
         discovering = false
         seen.clear()
+        seenAt.clear()
         lastTry.clear()
     }
 
@@ -1637,7 +1686,8 @@ class MainActivity : Activity() {
                 client.startAdvertising(wantAdv, serviceId, connectionCallback, adv)
                     .addOnSuccessListener { log("advertising started ($wantAdv)") }
                     .addOnFailureListener {
-                        if (advertised == wantAdv) advertised = null
+                        if (already(it, ConnectionsStatusCodes.STATUS_ALREADY_ADVERTISING)) { log("advertising was already running ($wantAdv)"); return@addOnFailureListener }
+                        if (advertised == wantAdv) advertised = null          // the next retry (every 4 s while searching) starts it again
                         log("advertising FAILED: ${describe(it)}")
                         if (searching) statusView.text = "Advertising failed: ${describe(it)}"
                     }
@@ -1653,7 +1703,8 @@ class MainActivity : Activity() {
                 client.startDiscovery(serviceId, discoveryCallback, disc)
                     .addOnSuccessListener { log("discovery started") }
                     .addOnFailureListener {
-                        discovering = false
+                        if (already(it, ConnectionsStatusCodes.STATUS_ALREADY_DISCOVERING)) { log("discovery was already running"); return@addOnFailureListener }
+                        discovering = false                                  // the next retry (every 4 s while searching) starts it again
                         log("discovery FAILED: ${describe(it)}")
                         if (searching) statusView.text = "Discovery failed: ${describe(it)}"
                     }
@@ -1665,6 +1716,15 @@ class MainActivity : Activity() {
 
         if (bleEnabled && (listing || (searching && (target == null || qrTargetIos)))) ble.startSearch()
         else { ble.stopSearch(); seenIphones.clear() }
+
+        // Wi-Fi / hotspot and Bluetooth links search in the same window as Nearby. Not for an iPhone scanned by QR (they cannot use these).
+        // Showing my code: only be findable. After scanning a code: only look for that one phone, and do not send beacons.
+        val wireIosTarget = target != null && qrTargetIos
+        wire.setSearch(
+            want = wireEnabled && running && searching && !wireIosTarget,
+            dialOut = !qrHosting,
+            advertise = target == null,
+            onlyId = if (target != null && !qrTargetIos) target else null)
     }
 
     // Advertise + discover together. Stops at the first new link or after searchSeconds.
@@ -1700,11 +1760,13 @@ class MainActivity : Activity() {
         qrDialog?.dismiss()
         qrDialog = null
         log("SEARCH stop: $reason")
+        if (wireEnabled && running) log("LINKS ${wire.diag()}")      // what the Wi-Fi / Bluetooth links did during this search
         refreshButtons()
         updateStatus()
     }
 
     private fun updateStatus() {
+        nearbyBusy = pending.keys.any { !ble.isBle(it) && !wire.isWire(it) }
         if (running) {
             val n = neighbors.size
             val parts = ArrayList<String>()
@@ -1725,11 +1787,14 @@ class MainActivity : Activity() {
             pendingSince.remove(id)
             val lab = label(id)
             pending.remove(id)
+            handshakes.remove(id)
             groupAtConnect.remove(id)
             log("connection attempt with $lab never finished: cleared")
             requestDialogs.remove(id)?.dismiss()
             if (ble.isBle(id)) ble.disconnect(id)
+            else if (wire.isWire(id)) wire.disconnect(id)
             else if (manualRequests.remove(id)) { client.disconnectFromEndpoint(id); toast("$lab did not answer.") }
+            else client.disconnectFromEndpoint(id)      // close the half-open Nearby connection too, or the next try is refused as "already connected"
         }
     }
 
@@ -1942,8 +2007,8 @@ class MainActivity : Activity() {
                 log("found $who: SKIPPED, already in my group, linking would make a loop")
             neighbors.size >= maxLinks ->
                 log("found $who: SKIPPED, I already have $maxLinks links")
-            target != null || myId < adv.id -> {
-                log("found $who: I start the connection")
+            target != null || myId < adv.id || (SystemClock.elapsedRealtime() - (seenAt[endpointId] ?: SystemClock.elapsedRealtime())) >= fallbackMs -> {
+                log("found $who: I start the connection${if (target == null && myId > adv.id) " (they did not, so I do)" else ""}")
                 pending[endpointId] = adv.name
                 pendingSince[endpointId] = SystemClock.elapsedRealtime()
                 lastTry[endpointId] = SystemClock.elapsedRealtime()
@@ -1953,13 +2018,14 @@ class MainActivity : Activity() {
                         log("request to $who FAILED: ${describe(it)}")
                     }
             }
-            else -> log("found $who: waiting for them to start the connection (they must be searching too)")
+            else -> log("found $who: waiting for them to start the connection (they must be searching too; I start it myself after ${fallbackMs / 1000} s if they do not)")
         }
     }
 
     private val retry = object : Runnable {
         override fun run() {
             if (!searching) return
+            syncRadios()          // starts advertising / discovery again if one of them failed (it only does something if one is missing)
             val now = SystemClock.elapsedRealtime()
             for ((ep, adv) in seen.toMap()) {
                 if (pending.containsKey(ep) || neighbors.containsKey(ep)) continue
@@ -1975,6 +2041,7 @@ class MainActivity : Activity() {
             if (adv == null) { log("found $endpointId with unreadable name \"${info.endpointName}\": ignored"); return }
             idOf[endpointId] = adv.id
             seen[endpointId] = adv
+            if (!seenAt.containsKey(endpointId)) seenAt[endpointId] = SystemClock.elapsedRealtime()
             refreshDevices()
             considerLink(endpointId, adv)
         }
@@ -1982,6 +2049,7 @@ class MainActivity : Activity() {
         override fun onEndpointLost(endpointId: String) {
             log("endpoint lost: ${label(endpointId)}")
             seen.remove(endpointId)
+            seenAt.remove(endpointId)
             refreshDevices()
         }
     }
@@ -1996,6 +2064,7 @@ class MainActivity : Activity() {
     // A link (Nearby or Bluetooth LE) is fully set up on both sides
     private fun linkUp(endpointId: String, name: String) {
         neighbors[endpointId] = name
+        log("link with ${label(endpointId)} is over ${viaName(endpointId)}")
         addLine("[linked with ${label(endpointId)}] (now ${neighbors.size} link${if (neighbors.size == 1) "" else "s"})")
         sendGroupControl(endpointId, tHello, groupAtConnect[endpointId] ?: groupId)
         // A new neighbour during a live stream: tell it not to send us that stream
@@ -2259,9 +2328,9 @@ class MainActivity : Activity() {
         return rowView
     }
 
-    // ---------- iPhone links over Bluetooth LE ----------
+    // ---------- links that are not Nearby: iPhones over Bluetooth LE, Android over Wi-Fi / Bluetooth ----------
     // Nearby does a handshake (name/group check, both sides accept) before a link counts.
-    // Over BLE the same handshake is done with two packets: INFO ("id|group|name") then ACCEPT.
+    // Over BLE, Wi-Fi and Bluetooth the same handshake is done with two packets: INFO ("id|group|name") then ACCEPT.
 
     private val bleHost = object : BleLink.Host {
         override fun bleLog(msg: String) = log("BLE: $msg")
@@ -2273,7 +2342,7 @@ class MainActivity : Activity() {
         }
 
         override fun bleMayConnect(): Boolean =
-            running && searching && neighbors.size + bleStates.size < maxLinks
+            running && searching && neighbors.size + handshakes.size < maxLinks
 
         // after scanning an iPhone's code, skip iPhones that advertise another id
         override fun bleWants(name: String?): Boolean {
@@ -2281,65 +2350,101 @@ class MainActivity : Activity() {
             return name == null || !name.startsWith("ML") || name == "ML$target"
         }
 
-        override fun bleUp(ep: String) {
-            bleStates[ep] = BleState()
-            pendingSince[ep] = SystemClock.elapsedRealtime()
-            sendGroupControl(ep, tInfo, "$myId|$groupId|$myName")
-        }
+        override fun bleUp(ep: String) = startHandshake(ep)
 
         override fun blePacket(ep: String, bytes: ByteArray) = dispatchPacket(ep, bytes)
 
-        override fun bleClosed(ep: String) {
-            bleStates.remove(ep)
-            pending.remove(ep)
-            pendingSince.remove(ep)
-            connectionCallback.onDisconnected(ep)       // same clean-up as a dropped Nearby link
+        override fun bleClosed(ep: String) = linkEnded(ep)
+    }
+
+    // Wi-Fi / hotspot and Bluetooth links between Android phones (see WireLink.kt)
+    private val wireHost = object : WireLink.Host {
+        override fun wireLog(msg: String) = log(msg)
+
+        override fun wireAllows(name: String): Boolean = whyNotAllowed(name) == null
+
+        override fun wireUp(ep: String) {
+            val why = when {
+                !running -> "no session"
+                !searching -> "I am not searching"
+                neighbors.size + handshakes.size >= maxLinks -> "I already have $maxLinks links"
+                else -> null
+            }
+            if (why != null) { log("${wire.via(ep)} link: closing it, $why"); wire.disconnect(ep); return }
+            startHandshake(ep)
         }
+
+        override fun wirePacket(ep: String, bytes: ByteArray) = dispatchPacket(ep, bytes)
+
+        override fun wireClosed(ep: String) = linkEnded(ep)
+
+        override fun wireNearbyBusy(): Boolean = nearbyBusy
     }
 
-    private fun bleReject(ep: String, who: String, why: String) {
-        log("BLE link with $who: REJECTED ($why)")
-        ble.disconnect(ep)
+    // the transport is up: swap INFO packets
+    private fun startHandshake(ep: String) {
+        handshakes[ep] = Handshake()
+        pendingSince[ep] = SystemClock.elapsedRealtime()
+        sendGroupControl(ep, tInfo, "$myId|$groupId|$myName")
     }
 
-    private fun bleHandleInfo(ep: String, text: String) {
-        val st = bleStates[ep] ?: return
+    // a BLE / Wi-Fi / Bluetooth link closed
+    private fun linkEnded(ep: String) {
+        handshakes.remove(ep)
+        pending.remove(ep)
+        pendingSince.remove(ep)
+        connectionCallback.onDisconnected(ep)       // same clean-up as a dropped Nearby link
+    }
+
+    private fun viaName(ep: String): String = when {
+        wire.isWire(ep) -> wire.via(ep)
+        ble.isBle(ep) -> "Bluetooth LE (iPhone)"
+        else -> "Nearby"
+    }
+
+    private fun rejectStream(ep: String, who: String, why: String) {
+        log("${viaName(ep)} link with $who: REJECTED ($why)")
+        disconnectEp(ep)
+    }
+
+    private fun handleInfo(ep: String, text: String) {
+        val st = handshakes[ep] ?: return
         if (st.gotInfo) return
         val adv = parse(text)
-        if (adv == null) { bleReject(ep, "\"$text\"", "unreadable info"); return }
+        if (adv == null) { rejectStream(ep, "\"$text\"", "unreadable info"); return }
         idOf[ep] = adv.id
-        val who = "\"${adv.name}\"/${adv.id} (group ${adv.group}, iPhone)"
+        val who = "\"${adv.name}\"/${adv.id} (group ${adv.group}${if (ble.isBle(ep)) ", iPhone" else ""})"
         val why = whyNotAllowed(adv.name)
         val target = qrTarget
         when {
-            target != null && adv.id != target -> bleReject(ep, who, "not the scanned device")
-            why != null -> bleReject(ep, who, why)
-            adv.group == groupId -> bleReject(ep, who, "same group as mine, would make a loop")
-            neighbors.size >= maxLinks -> bleReject(ep, who, "I already have $maxLinks links")
-            neighbors.keys.any { it != ep && idOf[it] == adv.id } -> bleReject(ep, who, "already linked with that device")
+            target != null && adv.id != target -> rejectStream(ep, who, "not the scanned device")
+            why != null -> rejectStream(ep, who, why)
+            adv.group == groupId -> rejectStream(ep, who, "same group as mine, would make a loop")
+            neighbors.size >= maxLinks -> rejectStream(ep, who, "I already have $maxLinks links")
+            neighbors.keys.any { it != ep && idOf[it] == adv.id } -> rejectStream(ep, who, "already linked with that device")
             else -> {
-                log("BLE link with $who initiated: accepting (my group $groupId)")
+                log("${viaName(ep)} link with $who initiated: accepting (my group $groupId)")
                 st.gotInfo = true
                 st.name = adv.name
                 pending[ep] = adv.name
                 groupAtConnect[ep] = groupId             // remembered before any hello can arrive
                 sendRaw(ep, byteArrayOf(tAccept.toByte()))
                 st.sentAccept = true
-                bleMaybeFinish(ep)
+                maybeFinishHandshake(ep)
             }
         }
     }
 
-    private fun bleHandleAccept(ep: String) {
-        val st = bleStates[ep] ?: return
+    private fun handleAccept(ep: String) {
+        val st = handshakes[ep] ?: return
         st.gotAccept = true
-        bleMaybeFinish(ep)
+        maybeFinishHandshake(ep)
     }
 
-    private fun bleMaybeFinish(ep: String) {
-        val st = bleStates[ep] ?: return
+    private fun maybeFinishHandshake(ep: String) {
+        val st = handshakes[ep] ?: return
         if (!(st.gotInfo && st.sentAccept && st.gotAccept)) return
-        bleStates.remove(ep)
+        handshakes.remove(ep)
         pending.remove(ep)
         pendingSince.remove(ep)
         linkUp(ep, st.name)
@@ -2373,7 +2478,7 @@ class MainActivity : Activity() {
         sendRaw(ep, b.array())
     }
 
-    // One entry point for every incoming packet, whichever link (Nearby or BLE) it came from
+    // One entry point for every incoming packet, whichever link (Nearby, BLE, Wi-Fi or Bluetooth) it came from
     private fun dispatchPacket(endpointId: String, bytes: ByteArray) {
         if (bytes.isEmpty()) return
         try {
@@ -2382,8 +2487,8 @@ class MainActivity : Activity() {
                 tPrune, tGraft -> handleStreamControl(bytes, endpointId)
                 tHello -> handleHello(endpointId, readText(bytes))
                 tGroup -> handleGroup(endpointId, readText(bytes))
-                tInfo -> bleHandleInfo(endpointId, readText(bytes))
-                tAccept -> bleHandleAccept(endpointId)
+                tInfo -> handleInfo(endpointId, readText(bytes))
+                tAccept -> handleAccept(endpointId)
             }
         } catch (e: Exception) {
             log("bad packet from ${label(endpointId)}: ${e.message}")
@@ -2391,11 +2496,19 @@ class MainActivity : Activity() {
     }
 
     private fun sendRaw(ep: String, bytes: ByteArray) {
-        if (ble.isBle(ep)) ble.send(ep, bytes) else client.sendPayload(ep, Payload.fromBytes(bytes))
+        when {
+            wire.isWire(ep) -> wire.send(ep, bytes)
+            ble.isBle(ep) -> ble.send(ep, bytes)
+            else -> client.sendPayload(ep, Payload.fromBytes(bytes))
+        }
     }
 
     private fun disconnectEp(ep: String) {
-        if (ble.isBle(ep)) ble.disconnect(ep) else client.disconnectFromEndpoint(ep)
+        when {
+            wire.isWire(ep) -> wire.disconnect(ep)
+            ble.isBle(ep) -> ble.disconnect(ep)
+            else -> client.disconnectFromEndpoint(ep)
+        }
     }
 
     private val payloadCallback = object : PayloadCallback() {
@@ -2535,6 +2648,12 @@ class MainActivity : Activity() {
                 if (ble.backlog(endpoint) >= maxInFlight) { dropped++; ls.dropped++; continue }
                 ls.sent++
                 ble.send(endpoint, packet)
+                continue
+            }
+            if (wire.isWire(endpoint)) {
+                if (wire.backlog(endpoint) >= maxInFlight) { dropped++; ls.dropped++; continue }
+                ls.sent++
+                wire.send(endpoint, packet)
                 continue
             }
             val waiting = inFlight.values.count { it.first == endpoint }

@@ -35,6 +35,24 @@ A session starts automatically (with the Speak / Listen choice already selected)
 The code holds only the phone's temporary id and name. The same rules as a search still apply (blocked names,
 "only link with", no loops, max 5 links). Works offline, between any mix of Android and iPhone.
 
+## How phones find and link with each other (Android to Android)
+A search now looks in three ways at once, so one weak radio no longer stops a link. The first one that works wins,
+and everything after that (groups, tree routing, audio) is exactly as before. The ideas come from the Network app.
+
+- **Nearby** (as before), with fixes: "already advertising / discovering" is no longer treated as a failure; a failed
+  start is retried every 4 s during the search; the phone that is *not* the one that should start a link starts it
+  itself after 8 s if nothing happened; a connection attempt that stalls is closed properly so the next try is not refused.
+- **Wi-Fi / hotspot** (`WireLink.kt`): searching phones send a UDP beacon every 3 s and dial whoever they hear over TCP
+  (port 47641, beacons on 47642). If the router or hotspot blocks broadcasts, a sweep of the local /24 finds the phone instead.
+  Works on one router, or when one phone is the hotspot. No internet needed.
+- **Bluetooth** (`WireLink.kt`): phones that linked before and paired phones are dialled first (no scan). Unpaired phones are
+  found by a short scan after the first 8 s, but only if they are visible: Settings > "Bluetooth visibility" on that phone.
+
+Same rules as before apply to all of them: both phones must be searching, blocked names, "only link with", no loops (same
+group), max 5 links, QR codes. A phone reachable in two ways still gets one link. Settings > "Wi-Fi & Bluetooth links" turns
+the two new ways off (Nearby then behaves as before, apart from the fixes above). iPhones still link over Bluetooth LE.
+The log shows `LINKS ...` at the end of each search and "link with X is over Wi-Fi / Bluetooth / Nearby" for each link.
+
 ## Screens
 - Home: a speak / listen switch (locked while a session runs), then one big round button. Before a
   session it starts one; in speak mode it is the mic (tap to go live, tap again to mute; it turns red
